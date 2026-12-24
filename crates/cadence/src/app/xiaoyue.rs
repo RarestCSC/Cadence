@@ -407,7 +407,7 @@ fn queue_track(
         let index = |track: Arc<Track>| queue.tracks.iter().position(|item| item.mid == track.mid);
         state.current_track = current.and_then(index);
         state.load.track = loading.and_then(index);
-    } else if queue.append_tracks([track]).is_some() {
+    } else if queue.append_tracks([track], state.current_track).is_some() {
         queue.modified = true;
     }
     state.set_shuffle(state.shuffle);
