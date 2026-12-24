@@ -43,8 +43,7 @@ use self::{
     browser::{BrowserEvent, BrowserView},
     lyrics_loading::LyricsCache,
     lyrics_view::{
-        CollapseLyrics, LYRIC_EXPANSION_DURATION, LyricsContent, LyricsInput, LyricsView,
-        combined_lyric_frame_interval,
+        CollapseLyrics, LyricsContent, LyricsInput, LyricsView, combined_lyric_frame_interval,
     },
     playback::{Playback, PlaybackEvent, PlaybackState},
     player_view::{PlayerAction, PlayerControlsView},
@@ -58,7 +57,9 @@ use crate::http::CachedImageCache;
 use crate::icons::{MediaIcon, media_icon_hsla};
 use crate::lyrics_cache::LyricDiskCache;
 use crate::player::AudioPlayer;
-use crate::settings::{AppSettings, CdnCacheStore, PersistedWindowSize, WindowDecoration};
+use crate::settings::{
+    AppSettings, CdnCacheStore, LyricTransitionStyle, PersistedWindowSize, WindowDecoration,
+};
 use crate::singleflight::SingleFlight;
 
 const PAGE_SIZE: u64 = 100;
@@ -549,10 +550,12 @@ impl CadenceView {
 
     fn lyrics_expansion_progress(&mut self, window: &mut Window, cx: &mut Context<Self>) -> f32 {
         // 裁剪与 CSD 图标取同一条动画；子视图中的同名 transition 会形成独立状态。
+        let animation = self.preferences.read(cx).settings.lyric_transition;
         let progress = transition(
             ("cover-backdrop", "expansion-progress"),
             if self.cover_backdrop_expanded { 1. } else { 0. },
-            Transition::new(LYRIC_EXPANSION_DURATION).ease(|progress| 1. - (1. - progress).powi(4)),
+            Transition::new(Duration::from_millis(u64::from(animation.duration_ms)))
+                .ease(move |progress| animation.curve.sample(progress)),
             window,
             cx,
         );
@@ -625,6 +628,7 @@ impl CadenceView {
         {
             return div().into_any_element();
         }
+        let style = self.preferences.read(cx).settings.lyric_transition.style;
         let available_height = (window.viewport_size().height - px(PLAYER_BAR_HEIGHT)).max(px(0.));
         // 只有已展开的裁剪区域遮挡输入，透明的未展开区域仍交给普通页面。
         div()
@@ -649,7 +653,10 @@ impl CadenceView {
                             .absolute()
                             .left_0()
                             .right_0()
-                            .bottom_0()
+                            .map(|layer| match style {
+                                LyricTransitionStyle::Reveal => layer.bottom_0(),
+                                LyricTransitionStyle::Slide => layer.top_0(),
+                            })
                             .h(available_height)
                             // 零高度裁剪仍会执行子视图布局；隐藏时缓存，保留资源预热与状态失效。
                             .child(if self.cover_backdrop_visible {

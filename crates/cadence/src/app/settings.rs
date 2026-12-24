@@ -19,10 +19,11 @@ use crate::cache::audio_cache_limit_bytes;
 use crate::design;
 use crate::runtime::RUNTIME;
 use crate::settings::{
-    AppSettings, ColorThemeMode, FrameRate, MAX_BACKGROUND_BLUR, MAX_IMAGE_CACHE_CAPACITY,
-    MAX_LYRIC_SCALE_PERCENT, MAX_NAVIGATION_HISTORY_LIMIT, MIN_SCALE_PERCENT, TrayIconStyle,
-    WindowDecoration, default_lyric_font_families, default_monospace_font_families,
-    default_ui_font_families, parse_font_families,
+    AppSettings, ColorThemeMode, FrameRate, LyricTransition, LyricTransitionCurve,
+    LyricTransitionStyle, MAX_BACKGROUND_BLUR, MAX_IMAGE_CACHE_CAPACITY, MAX_LYRIC_SCALE_PERCENT,
+    MAX_NAVIGATION_HISTORY_LIMIT, MIN_SCALE_PERCENT, TrayIconStyle, WindowDecoration,
+    default_lyric_font_families, default_monospace_font_families, default_ui_font_families,
+    parse_font_families,
 };
 
 struct SettingsInputs {
@@ -33,6 +34,7 @@ struct SettingsInputs {
     image_cache_capacity: Entity<InputState>,
     navigation_history_limit: Entity<InputState>,
     lyric_font_scale: Entity<InputState>,
+    lyric_transition_duration: Entity<InputState>,
     lyric_line_spacing: Entity<InputState>,
     lyric_background_min_overlay: Entity<InputState>,
     lyric_background_chroma: Entity<InputState>,
@@ -101,6 +103,17 @@ impl SettingsInputs {
             })
         };
         let lyric_font_scale_input = scale_input(settings.lyric_font_scale, window, cx);
+        let lyric_transition_duration_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(settings.lyric_transition.duration_ms.to_string())
+                .mask_pattern(MaskPattern::Number {
+                    separator: None,
+                    fraction: None,
+                })
+                .validate(|value, _| value.parse::<u32>().is_ok())
+                .min(1.)
+                .max(1000.)
+        });
         let lyric_line_spacing_input = scale_input(settings.lyric_line_spacing, window, cx);
         let lyric_background_min_overlay_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -165,6 +178,7 @@ impl SettingsInputs {
             image_cache_capacity: image_cache_capacity_input,
             navigation_history_limit: navigation_history_limit_input,
             lyric_font_scale: lyric_font_scale_input,
+            lyric_transition_duration: lyric_transition_duration_input,
             lyric_line_spacing: lyric_line_spacing_input,
             lyric_background_min_overlay: lyric_background_min_overlay_input,
             lyric_background_chroma: lyric_background_chroma_input,
@@ -204,6 +218,7 @@ pub(super) enum SettingsAction {
     ProgressRate(FrameRate),
     HighlightRate(FrameRate),
     ScrollRate(FrameRate),
+    LyricTransition(LyricTransition),
     AudioCacheLimit(u64),
     ImageCacheCapacity(usize),
     HistoryLimit(usize),
@@ -264,7 +279,7 @@ impl SettingsPage {
         // 窗口重开后替换窗口绑定；输入内容和滚动位置仍由同一个页面实体持有。
         self._input_subscriptions.clear();
         type ApplyNumberSetting = fn(&mut SettingsPage, &mut Window, &mut Context<SettingsPage>);
-        let numeric_inputs: [(_, _, _, ApplyNumberSetting); 10] = [
+        let numeric_inputs: [(_, _, _, ApplyNumberSetting); 11] = [
             (
                 &self.settings_inputs.audio_cache_limit,
                 1.,
@@ -288,6 +303,12 @@ impl SettingsPage {
                 10.,
                 MIN_SCALE_PERCENT as f64,
                 Self::apply_scale_settings,
+            ),
+            (
+                &self.settings_inputs.lyric_transition_duration,
+                10.,
+                1.,
+                Self::apply_lyric_transition_duration,
             ),
             (
                 &self.settings_inputs.lyric_line_spacing,
@@ -375,6 +396,28 @@ impl SettingsPage {
                 input.set_value(value.to_string(), window, cx)
             });
         cx.emit(SettingsAction::AudioCacheLimit(value));
+    }
+
+    fn apply_lyric_transition_duration(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.preferences.read(cx).settings.lyric_transition;
+        let duration_ms = self
+            .settings_inputs
+            .lyric_transition_duration
+            .read(cx)
+            .value()
+            .parse::<u32>()
+            .ok()
+            .filter(|value| (1..=1000).contains(value))
+            .unwrap_or(current.duration_ms);
+        self.settings_inputs
+            .lyric_transition_duration
+            .update(cx, |input, cx| {
+                input.set_value(duration_ms.to_string(), window, cx)
+            });
+        cx.emit(SettingsAction::LyricTransition(LyricTransition {
+            duration_ms,
+            ..current
+        }));
     }
 
     fn apply_image_cache_capacity(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -762,6 +805,50 @@ impl Render for SettingsPage {
                     }))
             })
             .collect::<Vec<_>>();
+        let lyric_transition = settings.lyric_transition;
+        let transition_controls = h_flex().gap_2().children([
+            Button::new("lyric-transition-reveal")
+                .label("揭示")
+                .ghost()
+                .selected(lyric_transition.style == LyricTransitionStyle::Reveal)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SettingsAction::LyricTransition(LyricTransition {
+                        style: LyricTransitionStyle::Reveal,
+                        ..lyric_transition
+                    }))
+                })),
+            Button::new("lyric-transition-slide")
+                .label("滑入")
+                .ghost()
+                .selected(lyric_transition.style == LyricTransitionStyle::Slide)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SettingsAction::LyricTransition(LyricTransition {
+                        style: LyricTransitionStyle::Slide,
+                        ..lyric_transition
+                    }))
+                })),
+        ]);
+        let curve_controls = h_flex().gap_2().children(
+            [
+                ("linear", "线性", LyricTransitionCurve::Linear),
+                ("quad", "缓出", LyricTransitionCurve::EaseOutQuad),
+                ("cubic", "柔和", LyricTransitionCurve::EaseOutCubic),
+                ("quart", "顺滑", LyricTransitionCurve::EaseOutQuart),
+            ]
+            .into_iter()
+            .map(|(id, label, curve)| {
+                Button::new(format!("lyric-curve-{id}"))
+                    .label(label)
+                    .ghost()
+                    .selected(lyric_transition.curve == curve)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(SettingsAction::LyricTransition(LyricTransition {
+                            curve,
+                            ..lyric_transition
+                        }))
+                    }))
+            }),
+        );
         div()
             .relative()
             .size_full()
@@ -1018,7 +1105,7 @@ impl Render for SettingsPage {
                                         .child(number_setting(
                                             "歌词字号缩放",
                                             "缩放主歌词、翻译与注音的文字大小，行高随之等比例调整",
-                                            &self.settings_inputs.lyric_font_scale,
+                                            &self.settings_inputs.lyric_transition_duration,
                                             "%",
                                             false,
                                         ))
@@ -1048,6 +1135,16 @@ impl Render for SettingsPage {
                                             "混色后若歌词文字对比度低于此值则调整背景明度；实际可达值受主题颜色限制",
                                             &self.settings_inputs.lyric_background_contrast,
                                             "∶1",
+                                            true,
+                                        ))
+                                        .child(div().text_xs().text_color(theme.secondary_foreground).child("歌词页开合动画"))
+                                        .child(transition_controls)
+                                        .child(curve_controls)
+                                        .child(number_setting(
+                                            "动画时长",
+                                            "开合动画时长（1–1000 毫秒）",
+                                            &self.settings_inputs.lyric_font_scale,
+                                            "ms",
                                             true,
                                         )),
                                 )
@@ -1132,6 +1229,15 @@ impl CadenceView {
                 self.set_lyric_highlight_frame_rate(*rate, window, cx)
             }
             SettingsAction::ScrollRate(rate) => self.set_lyric_scroll_frame_rate(*rate, window, cx),
+            SettingsAction::LyricTransition(animation) => {
+                let animation = *animation;
+                self.preferences.update(cx, |preferences, cx| {
+                    preferences.settings.lyric_transition = animation;
+                    cx.notify();
+                });
+                self.preferences.read(cx).save();
+                cx.notify();
+            }
             SettingsAction::AudioCacheLimit(value) => self.set_audio_cache_limit(*value, cx),
             SettingsAction::ImageCacheCapacity(value) => self.set_image_cache_capacity(*value, cx),
             SettingsAction::HistoryLimit(value) => self.set_navigation_history_limit(*value, cx),
@@ -1551,6 +1657,7 @@ mod tests {
                     SettingsAction::AudioCacheLimit(value) => *value,
                     SettingsAction::ImageCacheCapacity(value)
                     | SettingsAction::HistoryLimit(value) => *value as u64,
+                    SettingsAction::LyricTransition(animation) => u64::from(animation.duration_ms),
                     SettingsAction::Scale { lyric, spacing } => u64::from((*lyric).max(*spacing)),
                     _ => return,
                 };

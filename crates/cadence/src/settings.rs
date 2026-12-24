@@ -31,6 +31,64 @@ pub const DEFAULT_LYRIC_BACKGROUND_CONTRAST: f32 = 4.;
 pub const DEFAULT_BACKGROUND_BLUR: u32 = 28;
 pub const MAX_BACKGROUND_BLUR: u32 = 64;
 pub const DEFAULT_BACKGROUND_OPACITY: u32 = 40;
+pub const MAX_LYRIC_TRANSITION_MS: u32 = 1000;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LyricTransitionStyle {
+    Reveal,
+    Slide,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LyricTransitionCurve {
+    Linear,
+    EaseOutQuad,
+    EaseOutCubic,
+    EaseOutQuart,
+}
+
+impl LyricTransitionCurve {
+    pub fn sample(self, progress: f32) -> f32 {
+        match self {
+            Self::Linear => progress,
+            Self::EaseOutQuad => 1. - (1. - progress).powi(2),
+            Self::EaseOutCubic => 1. - (1. - progress).powi(3),
+            Self::EaseOutQuart => 1. - (1. - progress).powi(4),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct LyricTransition {
+    pub style: LyricTransitionStyle,
+    pub curve: LyricTransitionCurve,
+    pub duration_ms: u32,
+}
+
+impl Default for LyricTransition {
+    fn default() -> Self {
+        Self {
+            style: LyricTransitionStyle::Reveal,
+            curve: LyricTransitionCurve::EaseOutQuart,
+            duration_ms: 480,
+        }
+    }
+}
+
+impl Default for LyricTransitionStyle {
+    fn default() -> Self {
+        Self::Reveal
+    }
+}
+
+impl Default for LyricTransitionCurve {
+    fn default() -> Self {
+        Self::EaseOutQuart
+    }
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PersistedPlayback {
@@ -291,6 +349,7 @@ pub struct AppSettings {
     pub lyric_background_min_overlay_percent: u32,
     pub lyric_background_chroma: f32,
     pub lyric_background_contrast: f32,
+    pub lyric_transition: LyricTransition,
     pub audio_cache_limit_gb: u64,
     pub image_cache_capacity: usize,
     pub navigation_history_limit: usize,
@@ -330,6 +389,7 @@ impl Default for AppSettings {
             lyric_background_min_overlay_percent: DEFAULT_LYRIC_BACKGROUND_MIN_OVERLAY_PERCENT,
             lyric_background_chroma: DEFAULT_LYRIC_BACKGROUND_CHROMA,
             lyric_background_contrast: DEFAULT_LYRIC_BACKGROUND_CONTRAST,
+            lyric_transition: LyricTransition::default(),
             audio_cache_limit_gb: DEFAULT_AUDIO_CACHE_LIMIT_GB,
             image_cache_capacity: DEFAULT_IMAGE_CACHE_CAPACITY,
             navigation_history_limit: DEFAULT_NAVIGATION_HISTORY_LIMIT,
@@ -361,6 +421,10 @@ impl AppSettings {
         });
         self.background_blur = self.background_blur.min(MAX_BACKGROUND_BLUR);
         self.background_opacity = self.background_opacity.min(100);
+        self.lyric_transition.duration_ms = self
+            .lyric_transition
+            .duration_ms
+            .clamp(1, MAX_LYRIC_TRANSITION_MS);
         self.volume = normalized_volume(self.volume, 1.);
         self.last_nonzero_volume = normalized_volume(self.last_nonzero_volume, 1.).max(0.01);
         self.ui_font_families =
@@ -837,6 +901,7 @@ mod tests {
             lyric_background_min_overlay_percent: 120,
             lyric_background_chroma: 0.5,
             lyric_background_contrast: 30.,
+            lyric_transition: LyricTransition::default(),
             audio_cache_limit_gb: 0,
             image_cache_capacity: 0,
             navigation_history_limit: usize::MAX,
@@ -913,6 +978,11 @@ mod tests {
             lyric_background_min_overlay_percent: 25,
             lyric_background_chroma: 0.16,
             lyric_background_contrast: 4.5,
+            lyric_transition: LyricTransition {
+                style: LyricTransitionStyle::Slide,
+                curve: LyricTransitionCurve::Linear,
+                duration_ms: 320,
+            },
             audio_cache_limit_gb: 24,
             image_cache_capacity: 72,
             navigation_history_limit: 16,
