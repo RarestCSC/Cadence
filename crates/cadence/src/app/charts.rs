@@ -35,6 +35,18 @@ pub(super) struct ChartsPageState {
 }
 
 impl BrowserView {
+    fn chart_scroll_area(
+        id: &'static str,
+        handle: &ScrollHandle,
+        area: Stateful<Div>,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .relative()
+            .child(area)
+            .vertical_scrollbar(handle)
+    }
+
     pub(super) fn show_charts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let target = NavigationPage::Charts {
             scroll_offset: px(0.),
@@ -237,13 +249,11 @@ impl BrowserView {
             })
             .collect::<Vec<_>>();
 
-        div()
+        let area = div()
             .id("charts-page")
-            .flex_1()
-            .min_h_0()
+            .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.charts.scroll_handle)
-            .vertical_scrollbar(&self.charts.scroll_handle)
             .child(
                 v_flex()
                     .w_full()
@@ -301,7 +311,10 @@ impl BrowserView {
                             )
                             .child(v_flex().w_full().gap_6().children(sections)),
                     ),
-            )
+            );
+        Self::chart_scroll_area("charts", &self.charts.scroll_handle, area)
+            .flex_1()
+            .min_h_0()
             .into_any_element()
     }
 
@@ -471,7 +484,9 @@ impl BrowserView {
                     .h(px(280.))
                     .gap_2()
                     .items_start()
-                    .child(
+                    .child(Self::chart_scroll_area(
+                        "chart-year-list",
+                        &year_scroll,
                         v_flex()
                             .id("chart-years")
                             .debug_selector(|| "chart-years".to_owned())
@@ -479,10 +494,11 @@ impl BrowserView {
                             .h_full()
                             .overflow_y_scroll()
                             .track_scroll(&year_scroll)
-                            .children(years)
-                            .vertical_scrollbar(&year_scroll),
-                    )
-                    .child(
+                            .children(years),
+                    ))
+                    .child(Self::chart_scroll_area(
+                        "chart-week-list",
+                        &week_scroll,
                         v_flex()
                             .id(format!(
                                 "chart-weeks-{}-{}",
@@ -493,9 +509,8 @@ impl BrowserView {
                             .h_full()
                             .overflow_y_scroll()
                             .track_scroll(&week_scroll)
-                            .children(weeks)
-                            .vertical_scrollbar(&week_scroll),
-                    )
+                            .children(weeks),
+                    ))
             })
             .into_any_element()
     }
