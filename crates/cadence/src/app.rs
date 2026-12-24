@@ -20,8 +20,8 @@ mod preferences;
 mod progress_view;
 mod queue;
 mod search;
-mod xiaoyue;
 mod settings;
+mod xiaoyue;
 
 #[cfg(test)]
 mod tests;
@@ -359,14 +359,43 @@ impl CadenceView {
                 duration,
                 position,
                 same_track,
+                generation,
             } => {
+                let Some((pending, deadline)) =
+                    self.playback.read(cx).state.load.pending_presentation()
+                else {
+                    return;
+                };
+                if pending != *generation {
+                    return;
+                }
                 if !same_track {
                     self.lyrics_view.update(cx, |view, cx| {
                         view.start_track(mid, self.cover_backdrop_expanded, cx)
                     });
                 }
-                self.progress
-                    .update(cx, |view, cx| view.start_track(*position, *duration, cx));
+                let visible = self
+                    .window_handle
+                    .update(cx, |_, window, _| window.is_visible())
+                    .unwrap_or(false);
+                if !visible {
+                    self.release_track_presentation(pending, *position, *duration, cx);
+                } else {
+                    let position = *position;
+                    let duration = *duration;
+                    cx.spawn(async move |this, cx| {
+                        let executor = cx.background_executor();
+                        executor
+                            .timer(deadline.saturating_duration_since(executor.now()))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.release_track_presentation(pending, position, duration, cx) {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }
             PlaybackEvent::Stopped => self.progress.update(cx, |view, cx| view.stop(cx)),
             PlaybackEvent::CloseQualityMenu => self.quality_menu_open = false,
@@ -377,6 +406,31 @@ impl CadenceView {
             PlaybackEvent::PlayBrowsedTrack | PlaybackEvent::PlaylistLoaded(_) => {}
         }
         cx.notify();
+    }
+
+    fn release_track_presentation(
+        &mut self,
+        generation: u64,
+        position: Duration,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let still_pending = self
+            .playback
+            .read(cx)
+            .state
+            .load
+            .pending_presentation()
+            .is_some_and(|(current, _)| current == generation);
+        if !still_pending {
+            return false;
+        }
+        self.progress
+            .update(cx, |view, cx| view.start_track(position, duration, cx));
+        self.playback.update(cx, |playback, _| {
+            playback.state.load.present(generation);
+        });
+        true
     }
 
     fn notify_error(&self, message: impl Into<String>, cx: &mut Context<Self>) {

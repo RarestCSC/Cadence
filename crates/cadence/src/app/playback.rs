@@ -31,6 +31,7 @@ use crate::singleflight::SingleFlight;
 use crate::{inhibit::InhibitHandle, mpris::MprisHandle};
 
 const CDN_REFRESH_RETRY: Duration = Duration::from_secs(60);
+const TRACK_PRESENTATION_TIMEOUT: Duration = Duration::from_millis(450);
 
 pub(crate) struct Playback {
     pub(super) state: PlaybackState,
@@ -57,6 +58,7 @@ pub(super) enum PlaybackEvent {
         duration: Duration,
         position: Duration,
         same_track: bool,
+        generation: u64,
     },
     Stopped,
     PlayBrowsedTrack,
@@ -342,6 +344,7 @@ impl PlaybackState {
 pub(super) struct PlaybackLoad {
     pub(super) generation: u64,
     pub(super) xiaoyue_waiters: Vec<tokio::sync::oneshot::Sender<bool>>,
+    presentation: Option<(Instant, tokio::sync::oneshot::Sender<()>)>,
     // 属于播放队列，不是当前页面表格中的行号。
     pub(super) track: Option<usize>,
     // 加载中再次切换音质时沿用原来的播放意图，此时不能从已停止的音频设备推断。
@@ -353,12 +356,36 @@ impl PlaybackLoad {
     // 停止和退出需要先失效，再停止设备，最后清除加载标记。
     pub(super) fn invalidate(&mut self) -> u64 {
         self.xiaoyue_waiters.clear();
+        self.presentation = None;
         self.generation = self.generation.wrapping_add(1);
         self.generation
     }
 
     pub(super) fn is_current(&self, generation: u64) -> bool {
         self.generation == generation
+    }
+
+    pub(super) fn wait_for_presentation(
+        &mut self,
+        now: Instant,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (ready, presented) = tokio::sync::oneshot::channel();
+        self.presentation = Some((now + TRACK_PRESENTATION_TIMEOUT, ready));
+        presented
+    }
+
+    pub(super) fn pending_presentation(&self) -> Option<(u64, Instant)> {
+        self.presentation
+            .as_ref()
+            .map(|(deadline, _)| (self.generation, *deadline))
+    }
+
+    pub(super) fn present(&mut self, generation: u64) {
+        if self.is_current(generation)
+            && let Some((_, ready)) = self.presentation.take()
+        {
+            let _ = ready.send(());
+        }
     }
 
     pub(super) fn clear(&mut self) {
@@ -558,6 +585,7 @@ impl Playback {
             );
         });
         let generation = self.state.load.invalidate();
+        let presentation = self.state.load.wait_for_presentation(Instant::now());
         self.state.current_track = Some(index);
         self.state.set_shuffle(self.state.shuffle);
         self.state.load.track = Some(index);
@@ -570,6 +598,7 @@ impl Playback {
             duration: Duration::from_secs(track.duration_seconds),
             position: resume_at,
             same_track,
+            generation,
         });
         self.state.waiting_for_recommendation = false;
         self.persist_current_playback(cx);
@@ -608,8 +637,15 @@ impl Playback {
         }));
 
         cx.spawn(async move |this, cx| {
+            let mut presentation = Some(presentation);
             while let Some(event) = receiver.recv().await {
                 let finished = matches!(&event, PlaybackLoadEvent::Finished(_));
+                if finished
+                    && let Some(presented) = presentation.take()
+                    && presented.await.is_err()
+                {
+                    break;
+                }
                 let seeked = matches!(&event, PlaybackLoadEvent::Finished(Ok(_)));
                 let _ = this.update(cx, |this, cx| {
                     // 切歌、切音质或停止后，旧任务仍可能发来结果；不能据此替换当前音源。
