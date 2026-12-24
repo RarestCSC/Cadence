@@ -10,6 +10,7 @@ release = true
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
+base64 = "0.22"
 directories.workspace = true
 futures-util.workspace = true
 gpui.workspace = true
@@ -17,6 +18,9 @@ gpui-base.workspace = true
 gpui-component.workspace = true
 gpui-platform.workspace = true
 hashbrown.workspace = true
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 image.workspace = true
 keyring.workspace = true
 lru.workspace = true
@@ -34,6 +38,8 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 stream-download.workspace = true
+subtle = "2"
+tempfile = "3"
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true
@@ -42,6 +48,9 @@ xxhash-rust.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd.workspace = true

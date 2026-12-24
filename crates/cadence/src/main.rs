@@ -17,6 +17,7 @@ mod settings;
 mod single_instance;
 mod singleflight;
 mod tray;
+mod xiaoyue;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -263,6 +264,8 @@ fn main() {
                 }
             })
             .detach();
+
+            app::CadenceView::start_xiaoyue(&main_window.borrow().view, cx);
 
             #[cfg(target_os = "linux")]
             match mpris::install() {

@@ -20,6 +20,29 @@ use crate::{
 const PROFILE_URL: &str = "https://c6.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg";
 
 impl ProtocolClient {
+    pub async fn track_by_mid(
+        &self,
+        credential: &CredentialSession,
+        mid: &str,
+    ) -> Result<Option<Track>> {
+        let current = credential.ensure_fresh().await?;
+        let data = self
+            .call_with_session(
+                "music.pf_song_detail_svr",
+                "get_song_detail_yqq",
+                json!({ "song_mid": mid }),
+                credential,
+                &current,
+                None,
+            )
+            .await?;
+        let Some(info) = data.get("track_info").filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
+        let track = parse_track(info)?;
+        Ok((track.mid == mid).then_some(track))
+    }
+
     pub(crate) async fn ensure_encrypted_uin(
         &self,
         mut credential: QqCredential,

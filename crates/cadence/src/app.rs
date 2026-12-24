@@ -20,6 +20,7 @@ mod preferences;
 mod progress_view;
 mod queue;
 mod search;
+mod xiaoyue;
 mod settings;
 
 #[cfg(test)]

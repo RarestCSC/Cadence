@@ -183,6 +183,7 @@ pub(super) struct PlaybackState {
     pub(super) audio: Option<Arc<AudioPlayer>>,
     pub(super) queue: Option<PlaybackQueue>,
     pub(super) queue_generation: u64,
+    pub(super) xiaoyue_queue_name: Option<String>,
     // loading 可在当前歌曲播放时预取；waiting 表示已到队尾，结果到达后需要续播。
     pub(super) recommendation_loading: bool,
     pub(super) waiting_for_recommendation: bool,
@@ -208,6 +209,7 @@ impl PlaybackState {
             audio,
             queue: None,
             queue_generation: 0,
+            xiaoyue_queue_name: None,
             recommendation_loading: false,
             waiting_for_recommendation: false,
             current_track: None,
@@ -227,6 +229,7 @@ impl PlaybackState {
     pub(super) fn replace_queue(&mut self, queue: PlaybackQueue) -> u64 {
         // 队列补全与音源加载有不同的寿命；换队列不代替随后 start_playback 的音源失效。
         self.queue_generation = self.queue_generation.wrapping_add(1);
+        self.xiaoyue_queue_name = None;
         self.recommendation_loading = false;
         self.waiting_for_recommendation = false;
         self.queue = Some(queue);
@@ -337,7 +340,8 @@ impl PlaybackState {
 
 #[derive(Default)]
 pub(super) struct PlaybackLoad {
-    generation: u64,
+    pub(super) generation: u64,
+    pub(super) xiaoyue_waiters: Vec<tokio::sync::oneshot::Sender<bool>>,
     // 属于播放队列，不是当前页面表格中的行号。
     pub(super) track: Option<usize>,
     // 加载中再次切换音质时沿用原来的播放意图，此时不能从已停止的音频设备推断。
@@ -348,6 +352,7 @@ impl PlaybackLoad {
     // 只使旧结果失效，不取消任务或清除加载标记。
     // 停止和退出需要先失效，再停止设备，最后清除加载标记。
     pub(super) fn invalidate(&mut self) -> u64 {
+        self.xiaoyue_waiters.clear();
         self.generation = self.generation.wrapping_add(1);
         self.generation
     }
@@ -357,6 +362,7 @@ impl PlaybackLoad {
     }
 
     pub(super) fn clear(&mut self) {
+        self.xiaoyue_waiters.clear();
         // 保留版本，不能用 Default 重置；重新登录后的新请求仍须排除退出前的结果。
         self.track = None;
         self.autoplay = false;
@@ -617,6 +623,8 @@ impl Playback {
                             this.state.available_qualities = available_qualities;
                         }
                         PlaybackLoadEvent::Finished(result) => {
+                            let waiters = std::mem::take(&mut this.state.load.xiaoyue_waiters);
+                            let autoplay = this.state.load.autoplay;
                             this.state.load.clear();
                             let playback_result = match result {
                                 Ok((playback, location, available_qualities)) => {
@@ -637,6 +645,9 @@ impl Playback {
                                     Err(format!("获取歌曲“{}”失败：{error:#}", track_title))
                                 }
                             };
+                            for waiter in waiters {
+                                let _ = waiter.send(playback_result.is_ok());
+                            }
                             match playback_result {
                                 Ok(()) => {
                                     if let Some(audio) = &this.state.audio {
@@ -694,7 +705,6 @@ impl Playback {
         cx.notify();
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn play(&mut self, cx: &mut Context<Self>) {
         if self.state.load.track.is_some() {
             return;
@@ -713,7 +723,6 @@ impl Playback {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(super) fn pause_playback(&mut self, cx: &mut Context<Self>) {
         if self.state.load.track.is_none()
             && self
