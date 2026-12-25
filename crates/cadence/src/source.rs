@@ -20,11 +20,11 @@ pub(crate) struct SourceScript {
 }
 
 #[derive(Deserialize)]
-struct Platform {
+pub(super) struct Platform {
     #[serde(default)]
-    actions: Vec<String>,
+    pub(super) actions: Vec<String>,
     #[serde(default)]
-    qualitys: Vec<String>,
+    pub(super) qualitys: Vec<String>,
 }
 
 impl SourceScript {
@@ -171,7 +171,7 @@ fn inspect(code: &str) -> Result<()> {
     Ok(())
 }
 
-struct PublicDns;
+pub(super) struct PublicDns;
 
 impl dns::Resolve for PublicDns {
     fn resolve(&self, name: dns::Name) -> dns::Resolving {
@@ -191,12 +191,12 @@ impl dns::Resolve for PublicDns {
     }
 }
 
-fn is_local_name(name: &str) -> bool {
+pub(super) fn is_local_name(name: &str) -> bool {
     let name = name.trim_end_matches('.');
     !name.contains('.') || name.ends_with(".localhost") || name.ends_with(".local")
 }
 
-fn is_public_ip(ip: IpAddr) -> bool {
+pub(super) fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();

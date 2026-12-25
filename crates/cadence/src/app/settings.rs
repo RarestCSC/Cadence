@@ -751,10 +751,9 @@ impl Render for SettingsPage {
             .border_color(theme.border)
             .child(div().font_medium().child("第三方音源脚本"))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("可导入并检查 LX 脚本声明。启用状态会保存，但脚本不会参与播放。"),
+                div().text_xs().text_color(theme.muted_foreground).child(
+                    "可导入并检查 LX 脚本声明；启用后播放时按顺序尝试取链，失败回退 QQ 音乐。",
+                ),
             )
             .child(
                 h_flex()
