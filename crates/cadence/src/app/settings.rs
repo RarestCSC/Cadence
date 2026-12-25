@@ -25,8 +25,10 @@ use crate::settings::{
     default_lyric_font_families, default_monospace_font_families, default_ui_font_families,
     parse_font_families,
 };
+use crate::source::SourceScript;
 
 struct SettingsInputs {
+    source_url: Entity<InputState>,
     ui_font: Entity<InputState>,
     monospace_font: Entity<InputState>,
     lyric_font: Entity<InputState>,
@@ -171,6 +173,7 @@ impl SettingsInputs {
                 .max(100.)
         });
         Self {
+            source_url: cx.new(|cx| InputState::new(window, cx).placeholder("https://…/source.js")),
             ui_font: ui_font_input,
             monospace_font: monospace_font_input,
             lyric_font: lyric_font_input,
@@ -215,6 +218,10 @@ pub(super) enum SettingsAction {
     TrayIcon(TrayIconStyle),
     WindowDecoration(WindowDecoration),
     Quality(Quality),
+    ImportSourceFile,
+    ImportSourceUrl(String),
+    ToggleSource(usize),
+    DeleteSource(usize),
     ProgressRate(FrameRate),
     HighlightRate(FrameRate),
     ScrollRate(FrameRate),
@@ -737,6 +744,79 @@ impl Render for SettingsPage {
             })
             .collect::<Vec<_>>();
         let preferred_quality = settings.playback_quality;
+        let sources = v_flex()
+            .gap_2()
+            .pt_4()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(div().font_medium().child("第三方音源脚本"))
+            .child(
+                div().text_xs().text_color(theme.muted_foreground).child(
+                    "可导入并检查 LX 脚本声明；启用后播放时按顺序尝试取链，失败回退 QQ 音乐。",
+                ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Input::new(&self.settings_inputs.source_url)
+                            .flex_1()
+                            .min_w_0()
+                            .aria_label("音源脚本链接"),
+                    )
+                    .child(
+                        Button::new("import-source-url")
+                            .label("导入链接")
+                            .outline()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let url =
+                                    this.settings_inputs.source_url.read(cx).value().to_string();
+                                cx.emit(SettingsAction::ImportSourceUrl(url));
+                            })),
+                    )
+                    .child(
+                        Button::new("import-source-file")
+                            .label("导入文件")
+                            .outline()
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(SettingsAction::ImportSourceFile);
+                            })),
+                    ),
+            )
+            .children(
+                settings
+                    .source_scripts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, source)| {
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(source.name.clone()),
+                            )
+                            .child(
+                                Button::new(format!("toggle-source-{index}"))
+                                    .ghost()
+                                    .label(if source.enabled { "禁用" } else { "启用" })
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SettingsAction::ToggleSource(index));
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("delete-source-{index}"))
+                                    .ghost()
+                                    .label("删除")
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(SettingsAction::DeleteSource(index));
+                                    })),
+                            )
+                    })
+                    .collect::<Vec<_>>(),
+            );
         let quality_rows = Quality::ALL
             .chunks(2)
             .map(|row| {
@@ -1066,6 +1146,7 @@ impl Render for SettingsPage {
                                         )
                                         .children(quality_rows),
                                 )
+                                .child(sources)
                                 .child(
                                     v_flex()
                                         .gap_4()
@@ -1224,6 +1305,56 @@ impl CadenceView {
                 self.set_window_decoration(*decoration, window, cx)
             }
             SettingsAction::Quality(quality) => self.set_preferred_playback_quality(*quality, cx),
+            SettingsAction::ImportSourceFile => {
+                let selection = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("选择 LX 音源脚本".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = async {
+                        let Some(path) =
+                            selection.await??.and_then(|paths| paths.into_iter().next())
+                        else {
+                            return Ok(None);
+                        };
+                        RUNTIME
+                            .spawn(async move { SourceScript::from_file(&path).await })
+                            .await?
+                            .map(Some)
+                    }
+                    .await;
+                    let _ = this.update(cx, |this, cx| this.finish_source_import(result, cx));
+                })
+                .detach();
+            }
+            SettingsAction::ImportSourceUrl(url) => {
+                let url = url.clone();
+                let task = RUNTIME.spawn(async move { SourceScript::from_url(&url).await });
+                cx.spawn(async move |this, cx| {
+                    let result = task
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result.map(Some));
+                    let _ = this.update(cx, |this, cx| this.finish_source_import(result, cx));
+                })
+                .detach();
+            }
+            SettingsAction::ToggleSource(index) | SettingsAction::DeleteSource(index) => {
+                self.preferences.update(cx, |preferences, cx| {
+                    let sources = &mut preferences.settings.source_scripts;
+                    if let Some(source) = sources.get_mut(*index) {
+                        if matches!(action, SettingsAction::ToggleSource(_)) {
+                            source.enabled = !source.enabled;
+                        } else {
+                            sources.remove(*index);
+                        }
+                        preferences.save();
+                        cx.notify();
+                    }
+                });
+            }
             SettingsAction::ProgressRate(rate) => self.set_progress_frame_rate(*rate, window, cx),
             SettingsAction::HighlightRate(rate) => {
                 self.set_lyric_highlight_frame_rate(*rate, window, cx)
@@ -1273,6 +1404,27 @@ impl CadenceView {
                 monospace,
                 lyrics,
             } => self.set_font_settings(ui.clone(), monospace.clone(), lyrics.clone(), window, cx),
+        }
+    }
+
+    fn finish_source_import(
+        &mut self,
+        result: anyhow::Result<Option<SourceScript>>,
+        cx: &mut Context<Self>,
+    ) {
+        let result = result.and_then(|source| {
+            if let Some(source) = source {
+                self.preferences.update(cx, |preferences, cx| {
+                    source.add_to(&mut preferences.settings.source_scripts)?;
+                    preferences.save();
+                    cx.notify();
+                    Ok::<(), anyhow::Error>(())
+                })?;
+            }
+            Ok(())
+        });
+        if let Err(error) = result {
+            self.notify_error(format!("导入音源脚本失败：{error:#}"), cx);
         }
     }
 

@@ -17,6 +17,8 @@ use crate::runtime::RUNTIME;
 use crate::settings::{
     AppSettings, CdnCacheStore, PersistedPlayback, PersistedQueueContinuation, RepeatMode,
 };
+use crate::source::SourceScript;
+use crate::source_runtime::fetch_playback;
 
 use super::account::Account;
 use super::lyrics_loading::LyricsCache;
@@ -434,9 +436,39 @@ async fn prepare_playback_stream(
     credential: &CredentialSession,
     track: &Track,
     desired_quality: Quality,
+    source_scripts: &[SourceScript],
     reused_options: Option<Vec<PlaybackOption>>,
     sender: &mpsc::Sender<PlaybackLoadEvent>,
 ) -> anyhow::Result<(PreparedStream, PlaybackLocation, Vec<Quality>)> {
+    for script in source_scripts.iter().filter(|script| script.enabled) {
+        let Ok(script_playback) = fetch_playback(script, track, desired_quality).await else {
+            continue;
+        };
+        let option = PlaybackOption {
+            quality: script_playback.quality,
+            url: script_playback.url,
+            fallback_urls: Vec::new(),
+            encrypted: false,
+            ekey: None,
+        };
+        let Ok(stream) = prepare_playback_option(audio_cache, &option, track).await else {
+            continue;
+        };
+        let _ = sender
+            .send(PlaybackLoadEvent::Options(
+                script_playback.available_qualities.clone(),
+            ))
+            .await;
+        return Ok((
+            stream,
+            PlaybackLocation {
+                track_mid: track.mid.clone(),
+                quality: script_playback.quality,
+                options: Vec::new(),
+            },
+            script_playback.available_qualities,
+        ));
+    }
     // 旧地址可能已过期；复用失败后重新解析音源，再尝试当前可用的音质。
     let reused_stream = if let Some(options) = reused_options
         && let Some(option) = options
@@ -548,8 +580,13 @@ impl Playback {
             return;
         };
 
-        let desired_quality =
-            requested_quality.unwrap_or(self.preferences.read(cx).settings.playback_quality);
+        let (desired_quality, source_scripts) = {
+            let settings = &self.preferences.read(cx).settings;
+            (
+                requested_quality.unwrap_or(settings.playback_quality),
+                settings.source_scripts.clone(),
+            )
+        };
         let same_track = (self.state.current_track == Some(index)
             && self.state.load.track.is_some())
             || self
@@ -622,6 +659,7 @@ impl Playback {
                     &credential,
                     &track,
                     desired_quality,
+                    &source_scripts,
                     reused_options,
                     &sender,
                 )

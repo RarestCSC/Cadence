@@ -8,9 +8,11 @@ publish.workspace = true
 release = true
 
 [dependencies]
+aes = "0.8"
 anyhow.workspace = true
 bytes.workspace = true
 base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
 directories.workspace = true
 futures-util.workspace = true
 gpui.workspace = true
@@ -24,6 +26,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 image.workspace = true
 keyring.workspace = true
 lru.workspace = true
+md-5 = "0.10"
 cadence-api.workspace = true
 cadence-decrypt.workspace = true
 palette.workspace = true
@@ -31,6 +34,7 @@ qrcode.workspace = true
 quick-xml.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rquickjs.workspace = true
 resvg.workspace = true
 rodio.workspace = true
 rqrr.workspace = true
