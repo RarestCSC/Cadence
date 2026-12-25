@@ -55,6 +55,7 @@ reqwest = { version = "0.13", default-features = false, features = [
     "stream",
     "zstd",
 ] }
+rquickjs = "0.15"
 resvg = "0.46"
 rodio = "0.22.2"
 rqrr = "0.11"

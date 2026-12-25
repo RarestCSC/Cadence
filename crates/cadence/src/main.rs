@@ -16,6 +16,7 @@ mod runtime;
 mod settings;
 mod single_instance;
 mod singleflight;
+mod source;
 mod tray;
 mod xiaoyue;
 
