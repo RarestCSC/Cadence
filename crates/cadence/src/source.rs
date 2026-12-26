@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use reqwest::{Client, Url, dns};
-use rquickjs::{CatchResultExt as _, Context, Function, Runtime};
+use rquickjs::{CatchResultExt as _, Context, Function, Runtime, context::EvalOptions};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt as _;
 
@@ -146,7 +146,9 @@ fn inspect(code: &str) -> Result<()> {
     let context = Context::full(&runtime)?;
     let declaration = context.with(|ctx| -> Result<String> {
         let check: Function = ctx.eval(include_str!("source_bootstrap.js"))?;
-        ctx.eval::<(), _>(code.trim_start_matches('\u{feff}'))
+        let mut script_options = EvalOptions::default();
+        script_options.strict = false;
+        ctx.eval_with_options::<(), _>(code.trim_start_matches('\u{feff}'), script_options)
             .catch(&ctx)
             .map_err(|error| anyhow::anyhow!("脚本初始化失败：{error}"))?;
         ctx.drain_jobs()
@@ -179,10 +181,12 @@ impl dns::Resolve for PublicDns {
             if is_local_name(name.as_str()) {
                 return Err(std::io::Error::other("禁止解析本地主机名").into());
             }
-            let addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
+            let mut addresses: Vec<_> = tokio::net::lookup_host((name.as_str(), 0))
                 .await?
-                .filter(|address| is_public_ip(address.ip()))
+                .filter(|address| is_resolved_ip(address.ip()))
                 .collect();
+            // 本机 fake-IP 代理下 IPv6 假地址常连接超时，优先使用 IPv4。
+            addresses.sort_by_key(|address| matches!(address.ip(), IpAddr::V6(_)));
             if addresses.is_empty() {
                 return Err(std::io::Error::other("没有可用的公网地址").into());
             }
@@ -214,6 +218,23 @@ pub(super) fn is_public_ip(ip: IpAddr) -> bool {
         IpAddr::V6(ip) => {
             let [a, b, ..] = ip.segments();
             a & 0xe000 == 0x2000 && a != 0x2002 && (a != 0x2001 || (b > 0x1ff && b != 0xdb8))
+        }
+    }
+}
+
+// 本机透明代理/TUN 常用 RFC 2544 段作为 fake-IP；仅接受域名解析结果，仍拒绝字面量。
+pub(super) fn is_resolved_ip(ip: IpAddr) -> bool {
+    if is_public_ip(ip) {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            a == 198 && (b == 18 || b == 19)
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, c, ..] = ip.segments();
+            a == 0x2001 && b == 0x0002 && c == 0
         }
     }
 }

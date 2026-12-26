@@ -18,7 +18,7 @@ use crate::settings::{
     AppSettings, CdnCacheStore, PersistedPlayback, PersistedQueueContinuation, RepeatMode,
 };
 use crate::source::SourceScript;
-use crate::source_runtime::fetch_playback;
+use crate::source_runtime::{fetch_playback, log_script_error};
 
 use super::account::Account;
 use super::lyrics_loading::LyricsCache;
@@ -451,8 +451,12 @@ async fn prepare_playback_stream(
     sender: &mpsc::Sender<PlaybackLoadEvent>,
 ) -> anyhow::Result<(PreparedStream, PlaybackLocation, Vec<Quality>)> {
     for script in source_scripts.iter().filter(|script| script.enabled) {
-        let Ok(script_playback) = fetch_playback(script, track, desired_quality).await else {
-            continue;
+        let script_playback = match fetch_playback(script, track, desired_quality).await {
+            Ok(playback) => playback,
+            Err(error) => {
+                log_script_error(script.name.as_str(), "取链", &error);
+                continue;
+            }
         };
         let option = PlaybackOption {
             quality: script_playback.quality,
@@ -461,8 +465,12 @@ async fn prepare_playback_stream(
             encrypted: false,
             ekey: None,
         };
-        let Ok(stream) = prepare_playback_option(audio_cache, &option, track).await else {
-            continue;
+        let stream = match prepare_playback_option(audio_cache, &option, track).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                log_script_error(script.name.as_str(), "音频流准备", &error);
+                continue;
+            }
         };
         let _ = sender
             .send(PlaybackLoadEvent::Options(

@@ -17,7 +17,7 @@ use reqwest::{Client, Method, redirect};
 use rquickjs::function::Async;
 use rquickjs::{
     AsyncContext, AsyncRuntime, CatchResultExt as _, Ctx, Exception, Function, Object, Promise,
-    Result as JsResult,
+    Result as JsResult, context::EvalOptions,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -25,7 +25,9 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
-use crate::source::{Platform, PublicDns, SourceScript, is_local_name, is_public_ip};
+use crate::source::{
+    Platform, PublicDns, SourceScript, is_local_name, is_public_ip, is_resolved_ip,
+};
 
 const TRACK_SOURCE: &str = "tx";
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -69,13 +71,63 @@ struct LxHostRequest {
     timeout: Duration,
 }
 
+pub(crate) fn log_script_error(script_name: &str, stage: &str, error: &anyhow::Error) {
+    eprintln!(
+        "[LX音源] 脚本“{script_name}”在{stage}失败：{}",
+        sanitize_log_text(&format!("{error:#}"))
+    );
+}
+
+fn fail_stage(script_name: &str, stage: &str, error: anyhow::Error) -> anyhow::Error {
+    log_script_error(script_name, stage, &error);
+    error
+}
+
+pub(crate) fn sanitize_log_text(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut remaining = text;
+    loop {
+        let start = match (remaining.find("http://"), remaining.find("https://")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let Some(start) = start else {
+            output.push_str(remaining);
+            break;
+        };
+        output.push_str(&remaining[..start]);
+        let tail = &remaining[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"' | '\'' | '，' | '。'))
+            .unwrap_or(tail.len());
+        let raw = &tail[..end];
+        match Url::parse(raw) {
+            Ok(mut url) => {
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+                url.set_query(None);
+                url.set_fragment(None);
+                url.set_path("");
+                output.push_str(url.as_str());
+            }
+            Err(_) => output.push_str("<已脱敏链接>"),
+        }
+        remaining = &tail[end..];
+    }
+    output
+}
+
 pub(crate) async fn fetch_playback(
     script: &SourceScript,
     track: &Track,
     desired_quality: Quality,
 ) -> Result<ScriptPlayback> {
+    let script_name = script.name.as_str();
     let deadline = Instant::now() + SCRIPT_TIMEOUT;
-    let runtime = AsyncRuntime::new().context("无法创建音源脚本运行时")?;
+    let runtime = AsyncRuntime::new()
+        .context("无法创建音源脚本运行时")
+        .map_err(|error| fail_stage(script_name, "运行时初始化", error))?;
     runtime
         .set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)))
         .await;
@@ -83,58 +135,108 @@ pub(crate) async fn fetch_playback(
     runtime.set_max_stack_size(SCRIPT_STACK_BYTES).await;
     let context = AsyncContext::full(&runtime)
         .await
-        .context("无法创建音源脚本上下文")?;
+        .context("无法创建音源脚本上下文")
+        .map_err(|error| fail_stage(script_name, "运行时初始化", error))?;
     let outcome = tokio::time::timeout(
         SCRIPT_TIMEOUT,
         context.async_with(async |ctx| -> Result<RawScriptPlayback> {
-            register_host_functions(&ctx, &script.name)?;
+            register_host_functions(&ctx, script_name)
+                .map_err(|error| fail_stage(script_name, "环境初始化", error))?;
             ctx.eval::<(), _>(include_str!("source_runtime.js"))
                 .catch(&ctx)
-                .map_err(|error| anyhow!("音源脚本环境初始化失败：{error}"))?;
-            ctx.eval::<(), _>(script.code.trim_start_matches('\u{feff}'))
-                .catch(&ctx)
-                .map_err(|error| anyhow!("音源脚本初始化失败：{error}"))?;
+                .map_err(|error| anyhow!("音源脚本环境初始化失败：{error}"))
+                .map_err(|error| fail_stage(script_name, "环境初始化", error))?;
+            let mut script_options = EvalOptions::default();
+            script_options.strict = false;
+            ctx.eval_with_options::<(), _>(
+                script.code.trim_start_matches('\u{feff}'),
+                script_options,
+            )
+            .catch(&ctx)
+            .map_err(|error| anyhow!("音源脚本初始化失败：{error}"))
+            .map_err(|error| fail_stage(script_name, "脚本加载", error))?;
             ctx.drain_jobs()
-                .map_err(|_| anyhow!("音源脚本初始化任务失败"))?;
-            ensure!(Instant::now() < deadline, "音源脚本初始化超时");
-            let declaration_fn: Function = ctx.globals().get("__lxPlaybackDeclaration")?;
+                .map_err(|_| anyhow!("音源脚本初始化任务失败"))
+                .map_err(|error| fail_stage(script_name, "脚本加载", error))?;
+            if Instant::now() >= deadline {
+                return Err(fail_stage(
+                    script_name,
+                    "脚本加载",
+                    anyhow!("音源脚本初始化超时"),
+                ));
+            }
+            let declaration_fn: Function = ctx
+                .globals()
+                .get("__lxPlaybackDeclaration")
+                .map_err(|error| anyhow!("无法读取脚本声明：{error}"))
+                .map_err(|error| fail_stage(script_name, "inited 声明", error))?;
             let declaration: String = declaration_fn
                 .call(())
                 .catch(&ctx)
-                .map_err(|error| anyhow!("脚本未声明可用的 musicUrl 接口：{error}"))?;
-            let platforms: HashMap<String, Platform> =
-                serde_json::from_str(&declaration).context("脚本音源声明格式无效")?;
+                .map_err(|error| anyhow!("脚本未声明可用的 musicUrl 接口：{error}"))
+                .map_err(|error| fail_stage(script_name, "inited 声明", error))?;
+            let platforms: HashMap<String, Platform> = serde_json::from_str(&declaration)
+                .context("脚本音源声明格式无效")
+                .map_err(|error| fail_stage(script_name, "inited 声明", error))?;
             let platform = platforms
                 .get(TRACK_SOURCE)
-                .with_context(|| format!("脚本未声明 {TRACK_SOURCE} 平台"))?;
-            ensure!(
-                platform.actions.iter().any(|action| action == "musicUrl"),
-                "脚本未声明 musicUrl 接口"
-            );
+                .with_context(|| format!("脚本未声明 {TRACK_SOURCE} 平台"));
+            let platform =
+                platform.map_err(|error| fail_stage(script_name, "inited 声明", error))?;
+            if !platform.actions.iter().any(|action| action == "musicUrl") {
+                return Err(fail_stage(
+                    script_name,
+                    "inited 声明",
+                    anyhow!("脚本未声明 musicUrl 接口"),
+                ));
+            }
             let available_qualities = declared_qualities(&platform.qualitys);
-            ensure!(!available_qualities.is_empty(), "脚本未声明受支持音质");
+            if available_qualities.is_empty() {
+                return Err(fail_stage(
+                    script_name,
+                    "inited 声明",
+                    anyhow!("脚本未声明受支持音质"),
+                ));
+            }
             let quality = Quality::fallback_order(&available_qualities, desired_quality)
                 .into_iter()
                 .next()
-                .context("脚本没有可用音质")?;
-            let quality_name = lx_quality(quality).context("无法映射脚本音质")?;
+                .context("脚本没有可用音质")
+                .map_err(|error| fail_stage(script_name, "请求准备", error))?;
+            let quality_name = lx_quality(quality)
+                .context("无法映射脚本音质")
+                .map_err(|error| fail_stage(script_name, "请求准备", error))?;
             let music_info = lx_music_info(track).to_string();
-            let fetch: Function = ctx.globals().get("__lxFetch")?;
+            let fetch: Function = ctx
+                .globals()
+                .get("__lxFetch")
+                .map_err(|error| anyhow!("缺少取链入口：{error}"))
+                .map_err(|error| fail_stage(script_name, "请求 musicUrl", error))?;
             let promise: Promise = fetch
                 .call((TRACK_SOURCE, quality_name, music_info))
                 .catch(&ctx)
-                .map_err(|error| anyhow!("音源脚本取链失败：{error}"))?;
+                .map_err(|error| anyhow!("音源脚本取链失败：{error}"))
+                .map_err(|error| fail_stage(script_name, "请求 musicUrl", error))?;
             let response: String = promise
                 .into_future::<String>()
                 .await
                 .catch(&ctx)
-                .map_err(|error| anyhow!("音源脚本取链失败：{error}"))?;
-            let response: ScriptResponse =
-                serde_json::from_str(&response).context("音源脚本返回格式无效")?;
+                .map_err(|error| anyhow!("音源脚本取链失败：{error}"))
+                .map_err(|error| fail_stage(script_name, "请求 musicUrl", error))?;
+            let response: ScriptResponse = serde_json::from_str(&response)
+                .context("音源脚本返回格式无效")
+                .map_err(|error| fail_stage(script_name, "返回解析", error))?;
             if let Some(error) = response.error {
-                bail!("音源脚本取链失败：{error}");
+                return Err(fail_stage(
+                    script_name,
+                    "请求 musicUrl",
+                    anyhow!("音源脚本取链失败：{error}"),
+                ));
             }
-            let url = response.url.context("音源脚本未返回播放链接")?;
+            let url = response
+                .url
+                .context("音源脚本未返回播放链接")
+                .map_err(|error| fail_stage(script_name, "返回解析", error))?;
             Ok(RawScriptPlayback {
                 url,
                 quality,
@@ -143,9 +245,13 @@ pub(crate) async fn fetch_playback(
         }),
     )
     .await
-    .map_err(|_| anyhow!("音源脚本取链超时"))?;
-    let raw = outcome.map_err(|error| anyhow!("音源脚本任务异常：{error}"))??;
-    let url = validate_playback_url(&raw.url).await?;
+    .map_err(|_| fail_stage(script_name, "请求 musicUrl", anyhow!("音源脚本取链超时")))?;
+    let raw = outcome
+        .map_err(|error| anyhow!("音源脚本任务异常：{error}"))
+        .map_err(|error| fail_stage(script_name, "脚本执行", error))??;
+    let url = validate_playback_url(&raw.url)
+        .await
+        .map_err(|error| fail_stage(script_name, "返回解析", error))?;
     Ok(ScriptPlayback {
         url,
         quality: raw.quality,
@@ -171,7 +277,7 @@ fn register_host_functions<'js>(ctx: &Ctx<'js>, script_name: &str) -> Result<()>
     )?;
     ctx.globals().set("__lxSleep", sleep)?;
     ctx.globals()
-        .set("__lxRequest", lx_request_function(ctx)?)?;
+        .set("__lxRequest", lx_request_function(ctx, script_name)?)?;
     ctx.globals().set("__lxMd5", md5_function(ctx)?)?;
     ctx.globals()
         .set("__lxAesEncrypt", aes_function(ctx, false)?)?;
@@ -182,12 +288,14 @@ fn register_host_functions<'js>(ctx: &Ctx<'js>, script_name: &str) -> Result<()>
     Ok(())
 }
 
-fn lx_request_function<'js>(ctx: &Ctx<'js>) -> JsResult<Function<'js>> {
+fn lx_request_function<'js>(ctx: &Ctx<'js>, script_name: &str) -> JsResult<Function<'js>> {
+    let script_name = script_name.to_owned();
     Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, url: String, options: String| -> JsResult<Object<'js>> {
             let cancel = CancellationToken::new();
             let future_cancel = cancel.clone();
+            let script_name = script_name.clone();
             let future = async move {
                 let result = match parse_lx_request(url, options) {
                     Ok(request) => perform_lx_request(request, future_cancel).await,
@@ -195,7 +303,10 @@ fn lx_request_function<'js>(ctx: &Ctx<'js>) -> JsResult<Function<'js>> {
                 };
                 match result {
                     Ok(value) => value.to_string(),
-                    Err(error) => json!({ "error": format!("{error:#}") }).to_string(),
+                    Err(error) => {
+                        log_script_error(&script_name, "lx.request 代理", &error);
+                        json!({ "error": format!("{error:#}") }).to_string()
+                    }
                 }
             };
             let promise = Promise::wrap_future(&ctx, future)?;
@@ -545,7 +656,7 @@ async fn validate_playback_url(raw: &str) -> Result<String> {
         for address in addresses {
             count += 1;
             ensure!(
-                is_public_ip(address.ip()),
+                is_resolved_ip(address.ip()),
                 "音源脚本返回的链接指向本机或非公网地址"
             );
         }
