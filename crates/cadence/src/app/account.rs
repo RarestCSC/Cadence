@@ -540,6 +540,9 @@ impl CadenceView {
     }
 
     fn clear_account_session(&mut self, restart_login: bool, cx: &mut Context<Self>) {
+        if self.mini_mode {
+            self.restore_normal_from_account(cx);
+        }
         // 这些计数器阻止晚到结果覆盖新状态，并不取消已发出的网络请求。
         self.account
             .update(cx, |account, _| account.invalidate_login());

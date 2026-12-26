@@ -63,6 +63,7 @@ pub(super) enum PlaybackEvent {
         generation: u64,
     },
     Stopped,
+    PositionTick,
     PlayBrowsedTrack,
     CloseQualityMenu,
     VolumeChanged(f32),

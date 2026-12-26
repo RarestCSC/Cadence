@@ -581,7 +581,12 @@ impl Render for PlayerControlsView {
                                     .rounded(px(999.))
                                     .size(px(44.))
                                     .p_0()
-                                    .tooltip("迷你模式")
+                                    .tooltip(if super::window_is_floating(window) {
+                                        "迷你模式"
+                                    } else {
+                                        "请先恢复普通窗口"
+                                    })
+                                    .disabled(!super::window_is_floating(window))
                                     .child(div().w(px(28.)).flex().justify_center().child(
                                         media_icon(
                                             MediaIcon::WindowRestore,

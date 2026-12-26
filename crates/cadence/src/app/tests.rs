@@ -1326,3 +1326,108 @@ fn test_daily_queue_refresh() {
         None
     );
 }
+
+#[gpui::test]
+fn test_space_on_focused_queue_button_toggles_once(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{
+        Context, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+        ParentElement as _, Render, Styled as _, Window, div,
+    };
+    use gpui_component::button::{Button, ButtonVariants as _};
+
+    struct RootKeyHarness {
+        focus: gpui::FocusHandle,
+        toggles: Rc<Cell<usize>>,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for RootKeyHarness {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if super::handle_root_key_down(event, true, true, window, cx) {
+                        this.toggles.set(this.toggles.get() + 1);
+                    }
+                }))
+                .child(
+                    Button::new("mini-queue-toggle")
+                        .ghost()
+                        .child("播放队列")
+                        .on_click(cx.listener(move |_, _, _, _| {
+                            clicks.set(clicks.get() + 1);
+                        })),
+                )
+        }
+    }
+
+    cx.update(gpui_component::init);
+    let toggles = Rc::new(Cell::new(0));
+    let clicks = Rc::new(Cell::new(0));
+    let (view, cx) = cx.add_window_view(|_, cx| RootKeyHarness {
+        focus: cx.focus_handle(),
+        toggles: toggles.clone(),
+        clicks: clicks.clone(),
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        view.update(cx, |view, cx| view.focus.focus(window, cx));
+        window.draw(cx).clear(cx);
+    });
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, cx| {
+        assert!(!view.read(cx).focus.is_focused(window));
+    });
+    let press = |key: &str, held: bool, cx: &mut gpui::VisualTestContext| {
+        let keystroke = Keystroke::parse(key).unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: held,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+    };
+    press("space", false, cx);
+    assert_eq!(toggles.get(), 1);
+    assert_eq!(clicks.get(), 0);
+
+    press("space", true, cx);
+    assert_eq!(toggles.get(), 1);
+    assert_eq!(clicks.get(), 0);
+
+    press("enter", false, cx);
+    assert_eq!(toggles.get(), 1);
+    assert_eq!(clicks.get(), 1);
+}
+
+#[test]
+fn test_window_size_persistence_ignores_mini_and_unconfirmed_restore() {
+    use super::window_size_for_persistence;
+
+    let normal = gpui::size(px(1080.), px(680.));
+    let mini = gpui::size(px(420.), px(196.));
+
+    assert_eq!(window_size_for_persistence(true, None, true, mini), None);
+    assert_eq!(
+        window_size_for_persistence(false, None, false, normal),
+        None
+    );
+    assert_eq!(
+        window_size_for_persistence(false, Some(normal), true, mini),
+        None
+    );
+    assert_eq!(
+        window_size_for_persistence(false, Some(normal), true, normal),
+        Some(normal)
+    );
+    assert_eq!(
+        window_size_for_persistence(false, None, true, mini),
+        Some(mini)
+    );
+}

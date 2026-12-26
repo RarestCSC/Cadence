@@ -27,10 +27,11 @@ mod xiaoyue;
 #[cfg(test)]
 mod tests;
 
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cadence_api::ProtocolClient;
+use cadence_api::{ProtocolClient, Track};
 use gpui::{prelude::*, *};
 use gpui_base::motion::{Transition, transition};
 use gpui_component::{
@@ -76,6 +77,85 @@ const WINDOW_CORNER_RADIUS: f32 = 12.;
 const MINI_WINDOW_WIDTH: f32 = 420.;
 const MINI_WINDOW_HEIGHT: f32 = 196.;
 const MINI_QUEUE_PANEL_HEIGHT: f32 = 176.;
+const MINI_QUEUE_GAP: f32 = 4.;
+const MINI_QUEUE_USEFUL_HEIGHT: f32 = 56.;
+const MINI_CSD_TOP_PADDING: f32 = 34.;
+const MINI_BOTTOM_PADDING: f32 = 8.;
+const MINI_TRANSITION_TIMEOUT: Duration = Duration::from_millis(600);
+
+fn window_is_floating(window: &Window) -> bool {
+    matches!(window.window_bounds(), WindowBounds::Windowed(_))
+        && !window.is_maximized()
+        && !window.is_fullscreen()
+}
+
+fn size_matches(left: Size<Pixels>, right: Size<Pixels>) -> bool {
+    (f32::from(left.width) - f32::from(right.width)).abs() <= 2.
+        && (f32::from(left.height) - f32::from(right.height)).abs() <= 2.
+}
+
+fn mini_vertical_padding(window: &Window) -> f32 {
+    let top = if matches!(window.window_decorations(), Decorations::Client { .. }) {
+        MINI_CSD_TOP_PADDING
+    } else {
+        MINI_BOTTOM_PADDING
+    };
+    top + MINI_BOTTOM_PADDING
+}
+
+fn window_size_for_persistence(
+    mini_mode: bool,
+    restore_target: Option<Size<Pixels>>,
+    floating: bool,
+    actual: Size<Pixels>,
+) -> Option<Size<Pixels>> {
+    if mini_mode || !floating || actual.width <= px(0.) || actual.height <= px(0.) {
+        return None;
+    }
+    if restore_target.is_some_and(|target| !size_matches(actual, target)) {
+        return None;
+    }
+    Some(actual)
+}
+
+fn handle_root_key_down(
+    event: &KeyDownEvent,
+    mini_mode: bool,
+    signed_in: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let keystroke = &event.keystroke;
+    if mini_mode
+        && keystroke.key == "tab"
+        && !keystroke.modifiers.control
+        && !keystroke.modifiers.alt
+        && !keystroke.modifiers.platform
+        && !keystroke.modifiers.function
+        && !window.has_focused_input(cx)
+    {
+        if keystroke.modifiers.shift {
+            window.focus_prev(cx);
+        } else {
+            window.focus_next(cx);
+        }
+        window.prevent_default();
+        cx.stop_propagation();
+        return false;
+    }
+    if keystroke.key != "space"
+        || keystroke.modifiers.modified()
+        || !signed_in
+        || window.has_focused_input(cx)
+        || !window.is_window_active()
+    {
+        return false;
+    }
+    let toggle = !event.is_held;
+    window.prevent_default();
+    cx.stop_propagation();
+    toggle
+}
 
 fn page_horizontal_padding(narrow: bool) -> Pixels {
     if narrow { px(20.) } else { px(24.) }
@@ -133,7 +213,16 @@ pub struct CadenceView {
     mini_mode: bool,
     mini_queue_expanded: bool,
     mini_normal_size: Option<Size<Pixels>>,
-    mini_queue_scroll: ScrollHandle,
+    mini_collapsed_size: Option<Size<Pixels>>,
+    mini_expanded_width: Option<Pixels>,
+    mini_restore_target: Option<Size<Pixels>>,
+    mini_generation: u64,
+    mini_queue_scroll: UniformListScrollHandle,
+    mini_queue_snapshot: Option<Rc<Vec<Arc<Track>>>>,
+    mini_queue_snapshot_key: Option<(u64, usize)>,
+    mini_scroll_to_current: bool,
+    root_focus: FocusHandle,
+    mini_queue_button_focus: FocusHandle,
 
     window_handle: AnyWindowHandle,
     _subscriptions: Vec<Subscription>,
@@ -284,7 +373,16 @@ impl CadenceView {
             mini_mode: false,
             mini_queue_expanded: false,
             mini_normal_size: None,
-            mini_queue_scroll: ScrollHandle::new(),
+            mini_collapsed_size: None,
+            mini_expanded_width: None,
+            mini_restore_target: None,
+            mini_generation: 0,
+            mini_queue_scroll: UniformListScrollHandle::new(),
+            mini_queue_snapshot: None,
+            mini_queue_snapshot_key: None,
+            mini_scroll_to_current: false,
+            root_focus: cx.focus_handle(),
+            mini_queue_button_focus: cx.focus_handle(),
             window_handle: window.window_handle(),
             _subscriptions: subscriptions,
             _window_subscriptions: Vec::new(),
@@ -318,6 +416,14 @@ impl CadenceView {
             self.mini_mode = false;
             self.mini_queue_expanded = false;
             self.mini_normal_size = None;
+            self.mini_collapsed_size = None;
+            self.mini_expanded_width = None;
+            self.mini_restore_target = None;
+            self.mini_generation = self.mini_generation.wrapping_add(1);
+            self.mini_queue_scroll = UniformListScrollHandle::new();
+            self.mini_queue_snapshot = None;
+            self.mini_queue_snapshot_key = None;
+            self.mini_scroll_to_current = false;
         }
         self.window_handle = window.window_handle();
         self.browser
@@ -343,18 +449,54 @@ impl CadenceView {
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 if this.mini_mode {
+                    if !window_is_floating(window) {
+                        this.exit_mini_layout_for_system();
+                        this.root_focus.focus(window, cx);
+                        cx.notify();
+                        return;
+                    }
+                    let actual = window.viewport_size();
+                    if actual.width > px(0.) && actual.height > px(0.) {
+                        let normal = this.mini_normal_size;
+                        // 忽略进入迷你态前迟到或恢复普通窗口时迟到的普通尺寸通知。
+                        if !normal.is_some_and(|normal| size_matches(actual, normal)) {
+                            if this.mini_queue_expanded {
+                                this.mini_expanded_width = Some(actual.width);
+                            } else {
+                                this.mini_collapsed_size = Some(actual);
+                            }
+                        }
+                    }
                     return;
                 }
-                let size = window.window_bounds().get_bounds().size;
-                let width = f32::from(size.width).round() as u32;
-                let height = f32::from(size.height).round() as u32;
-                if width > 0 && height > 0 {
-                    {
-                        let value = Some(PersistedWindowSize { width, height });
-                        this.preferences.update(cx, |preferences, _| {
-                            preferences.settings.window_size = value;
-                        });
+                let floating = window_is_floating(window);
+                let actual = window.viewport_size();
+                if this.mini_restore_target.is_some() {
+                    if !floating {
+                        this.mini_restore_target = None;
+                        this.mini_normal_size = None;
+                        this.mini_generation = this.mini_generation.wrapping_add(1);
+                        cx.notify();
+                        return;
                     }
+                    if window_size_for_persistence(
+                        false,
+                        this.mini_restore_target,
+                        floating,
+                        actual,
+                    )
+                    .is_some()
+                    {
+                        this.mini_restore_target = None;
+                        this.mini_generation = this.mini_generation.wrapping_add(1);
+                        this.mini_normal_size = None;
+                        this.save_normal_window_size(actual, cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if let Some(actual) = window_size_for_persistence(false, None, floating, actual) {
+                    this.save_normal_window_size(actual, cx);
                 }
                 cx.notify();
             }),
@@ -428,7 +570,9 @@ impl CadenceView {
                 .player_controls
                 .update(cx, |view, cx| view.reset_volume(*volume, cx)),
             PlaybackEvent::Error(message) => self.notify_error(message.clone(), cx),
-            PlaybackEvent::PlayBrowsedTrack | PlaybackEvent::PlaylistLoaded(_) => {}
+            PlaybackEvent::PositionTick
+            | PlaybackEvent::PlayBrowsedTrack
+            | PlaybackEvent::PlaylistLoaded(_) => {}
         }
         cx.notify();
     }
@@ -765,9 +909,12 @@ impl CadenceView {
             .into_any_element()
     }
 
-    fn render_window_controls(&self, window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
+    fn render_window_controls(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let glyph = hsla(0., 0., 0., 0.55);
-        let dot = |id: &'static str, color: Hsla, icon: MediaIcon, action: fn(&mut Window)| {
+        let dot = |id: &'static str,
+                   color: Hsla,
+                   icon: MediaIcon,
+                   action: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
             div()
                 .id(id)
                 .size(px(24.))
@@ -775,7 +922,7 @@ impl CadenceView {
                 .items_center()
                 .justify_center()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, _| action(window))
+                .on_click(move |event, window, cx| action(event, window, cx))
                 .child(
                     div()
                         .size(px(16.))
@@ -792,6 +939,13 @@ impl CadenceView {
                         ),
                 )
         };
+        let maximize = cx.listener(|this, _: &ClickEvent, window, cx| {
+            if this.mini_mode {
+                this.set_mini_mode(false, window, cx);
+            } else {
+                window.zoom_window();
+            }
+        });
         h_flex()
             .id("window-controls")
             .group("window-controls")
@@ -803,13 +957,13 @@ impl CadenceView {
                 "window-close",
                 rgb(0xff5f57).into(),
                 MediaIcon::WindowClose,
-                |window| window.remove_window(),
+                Box::new(|_, window, _| window.remove_window()),
             ))
             .child(dot(
                 "window-minimize",
                 rgb(0xfebc2e).into(),
                 MediaIcon::WindowMinimize,
-                |window| window.minimize_window(),
+                Box::new(|_, window, _| window.minimize_window()),
             ))
             .child(dot(
                 "window-maximize",
@@ -819,9 +973,126 @@ impl CadenceView {
                 } else {
                     MediaIcon::WindowMaximize
                 },
-                |window| window.zoom_window(),
+                Box::new(maximize),
             ))
             .into_any_element()
+    }
+
+    fn save_normal_window_size(&self, size: Size<Pixels>, cx: &mut Context<Self>) {
+        let width = f32::from(size.width).round() as u32;
+        let height = f32::from(size.height).round() as u32;
+        if width > 0 && height > 0 {
+            let value = Some(PersistedWindowSize { width, height });
+            self.preferences.update(cx, |preferences, _| {
+                preferences.settings.window_size = value;
+            });
+        }
+    }
+
+    fn restore_normal_size(&mut self, cx: &mut Context<Self>) -> Size<Pixels> {
+        let target = self
+            .mini_normal_size
+            .filter(|size| size.width > px(0.) && size.height > px(0.))
+            .unwrap_or_else(|| crate::initial_window_size(self.window_size(cx), cx));
+        self.mini_normal_size = Some(target);
+        target
+    }
+
+    fn exit_mini_layout_for_system(&mut self) {
+        self.mini_mode = false;
+        self.mini_queue_expanded = false;
+        self.mini_normal_size = None;
+        self.mini_collapsed_size = None;
+        self.mini_expanded_width = None;
+        self.mini_restore_target = None;
+        self.mini_generation = self.mini_generation.wrapping_add(1);
+        self.mini_queue_snapshot = None;
+        self.mini_queue_snapshot_key = None;
+        self.mini_scroll_to_current = false;
+    }
+
+    fn schedule_mini_restore_timeout(&mut self, cx: &mut Context<Self>, generation: u64) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(MINI_TRANSITION_TIMEOUT)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.mini_generation == generation && this.mini_restore_target.take().is_some() {
+                    this.mini_normal_size = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_mini_expand_timeout(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        generation: u64,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(MINI_TRANSITION_TIMEOUT)
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.mini_generation != generation
+                    || !this.mini_mode
+                    || !this.mini_queue_expanded
+                {
+                    return;
+                }
+                if this.mini_queue_available_height(window) < px(MINI_QUEUE_USEFUL_HEIGHT) {
+                    this.collapse_mini_queue(window, cx, true);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_normal_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.restore_normal_size(cx);
+        self.mini_mode = false;
+        self.mini_queue_expanded = false;
+        self.mini_collapsed_size = None;
+        self.mini_expanded_width = None;
+        self.mini_queue_snapshot = None;
+        self.mini_queue_snapshot_key = None;
+        self.mini_scroll_to_current = false;
+        self.mini_generation = self.mini_generation.wrapping_add(1);
+        self.mini_restore_target = Some(target);
+        let generation = self.mini_generation;
+        self.root_focus.focus(window, cx);
+        window.resize(target);
+        self.schedule_mini_restore_timeout(cx, generation);
+        cx.notify();
+    }
+
+    fn restore_normal_from_account(&mut self, cx: &mut Context<Self>) {
+        let target = self.restore_normal_size(cx);
+        self.mini_mode = false;
+        self.mini_queue_expanded = false;
+        self.mini_collapsed_size = None;
+        self.mini_expanded_width = None;
+        self.mini_queue_snapshot = None;
+        self.mini_queue_snapshot_key = None;
+        self.mini_scroll_to_current = false;
+        self.mini_generation = self.mini_generation.wrapping_add(1);
+        let generation = self.mini_generation;
+        self.mini_restore_target = Some(target);
+        let resized = self
+            .window_handle
+            .update(cx, |_, window, _| window.resize(target))
+            .is_ok();
+        if resized {
+            self.schedule_mini_restore_timeout(cx, generation);
+        } else {
+            self.mini_restore_target = None;
+            self.mini_normal_size = None;
+            self.mini_generation = self.mini_generation.wrapping_add(1);
+        }
+        cx.notify();
     }
 
     fn set_mini_mode(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -832,24 +1103,76 @@ impl CadenceView {
             if self.account.read(cx).state != AccountState::SignedIn {
                 return;
             }
+            if !window_is_floating(window) {
+                self.notify_error("请先恢复普通窗口", cx);
+                return;
+            }
             if self.cover_backdrop_expanded {
                 self.set_cover_backdrop_expanded(false, window, cx);
             }
             self.account_menu_open = false;
             self.quality_menu_open = false;
-            let bounds = window.window_bounds().get_bounds();
-            self.mini_normal_size = Some(bounds.size);
+            let normal = if self.mini_restore_target.is_some() {
+                self.restore_normal_size(cx)
+            } else {
+                let viewport = window.viewport_size();
+                if viewport.width > px(0.) && viewport.height > px(0.) {
+                    viewport
+                } else {
+                    crate::initial_window_size(self.window_size(cx), cx)
+                }
+            };
+            self.mini_normal_size = Some(normal);
+            self.save_normal_window_size(normal, cx);
+            self.mini_generation = self.mini_generation.wrapping_add(1);
+            self.mini_restore_target = None;
             self.mini_mode = true;
             self.mini_queue_expanded = false;
+            self.mini_collapsed_size = Some(size(px(MINI_WINDOW_WIDTH), px(MINI_WINDOW_HEIGHT)));
+            self.mini_expanded_width = None;
+            self.mini_queue_snapshot = None;
+            self.mini_queue_snapshot_key = None;
+            self.mini_scroll_to_current = false;
+            self.root_focus.focus(window, cx);
             window.resize(size(px(MINI_WINDOW_WIDTH), px(MINI_WINDOW_HEIGHT)));
+            cx.notify();
         } else {
-            self.mini_mode = false;
-            self.mini_queue_expanded = false;
-            let normal = self
-                .mini_normal_size
-                .take()
-                .unwrap_or_else(|| size(px(1080.), px(680.)));
-            window.resize(normal);
+            self.start_normal_restore(window, cx);
+        }
+    }
+
+    fn mini_queue_available_height(&self, window: &Window) -> Pixels {
+        let padding = px(mini_vertical_padding(window));
+        let inner = (window.viewport_size().height - padding).max(px(0.));
+        let base_height = self
+            .mini_collapsed_size
+            .map_or(px(MINI_WINDOW_HEIGHT), |size| size.height);
+        let player_height = (base_height - padding).max(px(0.)).min(inner);
+        (inner - player_height - px(MINI_QUEUE_GAP)).max(px(0.))
+    }
+
+    fn collapse_mini_queue(&mut self, window: &mut Window, cx: &mut Context<Self>, prompt: bool) {
+        let base = self
+            .mini_collapsed_size
+            .unwrap_or_else(|| size(px(MINI_WINDOW_WIDTH), px(MINI_WINDOW_HEIGHT)));
+        let width = self
+            .mini_expanded_width
+            .filter(|width| *width > px(0.))
+            .unwrap_or(base.width);
+        let target = size(width, base.height);
+        self.mini_queue_expanded = false;
+        self.mini_collapsed_size = Some(target);
+        self.mini_expanded_width = None;
+        self.mini_queue_snapshot = None;
+        self.mini_queue_snapshot_key = None;
+        self.mini_scroll_to_current = false;
+        self.mini_generation = self.mini_generation.wrapping_add(1);
+        window.resize(target);
+        if self.mini_mode {
+            self.mini_queue_button_focus.focus(window, cx);
+        }
+        if prompt {
+            self.notify_error("窗口可用空间不足，请移动窗口后重试", cx);
         }
         cx.notify();
     }
@@ -858,13 +1181,26 @@ impl CadenceView {
         if !self.mini_mode {
             return;
         }
-        self.mini_queue_expanded = !self.mini_queue_expanded;
-        let height = if self.mini_queue_expanded {
-            MINI_WINDOW_HEIGHT + MINI_QUEUE_PANEL_HEIGHT + 4.
-        } else {
-            MINI_WINDOW_HEIGHT
-        };
-        window.resize(size(px(MINI_WINDOW_WIDTH), px(height)));
+        if self.mini_queue_expanded {
+            self.collapse_mini_queue(window, cx, false);
+            return;
+        }
+        let base = self
+            .mini_collapsed_size
+            .unwrap_or_else(|| size(px(MINI_WINDOW_WIDTH), px(MINI_WINDOW_HEIGHT)));
+        self.mini_queue_expanded = true;
+        self.mini_collapsed_size = Some(base);
+        self.mini_expanded_width = Some(base.width);
+        self.mini_queue_snapshot = None;
+        self.mini_queue_snapshot_key = None;
+        self.mini_scroll_to_current = true;
+        self.mini_generation = self.mini_generation.wrapping_add(1);
+        let generation = self.mini_generation;
+        window.resize(size(
+            base.width,
+            base.height + px(MINI_QUEUE_PANEL_HEIGHT + MINI_QUEUE_GAP),
+        ));
+        self.schedule_mini_expand_timeout(window, cx, generation);
         cx.notify();
     }
 
@@ -873,18 +1209,15 @@ impl CadenceView {
         mid: &str,
         position: Duration,
         cx: &App,
-    ) -> (String, Option<String>) {
+    ) -> (String, Option<String>, bool) {
         let cache = self.lyrics.read(cx);
         if let Some(lyrics) = cache.adopted.get(mid) {
             let lines = &lyrics.parsed.lines;
             if lines.is_empty() {
-                return ("暂无歌词".to_owned(), None);
+                return ("暂无歌词".to_owned(), None, false);
             }
-            let index = lyrics
-                .parsed
-                .active_index(position)
-                .unwrap_or(0)
-                .min(lines.len() - 1);
+            let active = lyrics.parsed.active_index(position);
+            let index = active.unwrap_or(0).min(lines.len() - 1);
             let line = &lines[index];
             let secondary = line
                 .translation
@@ -896,19 +1229,53 @@ impl CadenceView {
                         .map(|line| line.text.clone())
                         .filter(|text| !text.trim().is_empty())
                 });
-            return (line.text.clone(), secondary);
+            return (line.text.clone(), secondary, active.is_some());
         }
         if cache.loading.contains(mid) {
-            ("歌词加载中…".to_owned(), None)
+            ("歌词加载中…".to_owned(), None, false)
+        } else if cache.errors.contains_key(mid) {
+            ("歌词加载失败".to_owned(), None, false)
         } else {
-            ("暂无歌词".to_owned(), None)
+            ("暂无歌词".to_owned(), None, false)
         }
     }
 
     fn render_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let client_decorations = matches!(window.window_decorations(), Decorations::Client { .. });
-        let (track, loading, show_pause, position, tracks, current_index) = {
+        let top_padding = if client_decorations {
+            MINI_CSD_TOP_PADDING
+        } else {
+            MINI_BOTTOM_PADDING
+        };
+        let vertical_padding = top_padding + MINI_BOTTOM_PADDING;
+        let inner_height = (window.viewport_size().height - px(vertical_padding)).max(px(0.));
+        let collapsed_height = self
+            .mini_collapsed_size
+            .map_or(px(MINI_WINDOW_HEIGHT), |size| size.height);
+        let player_target_height = (collapsed_height - px(vertical_padding)).max(px(0.));
+        let player_height = if self.mini_queue_expanded {
+            player_target_height.min(inner_height)
+        } else {
+            inner_height
+        };
+        let queue_height = if self.mini_queue_expanded {
+            (inner_height - player_height - px(MINI_QUEUE_GAP))
+                .max(px(0.))
+                .min(px(MINI_QUEUE_PANEL_HEIGHT))
+        } else {
+            px(0.)
+        };
+        let (
+            track,
+            loading,
+            show_pause,
+            position,
+            current_index,
+            loading_index,
+            queue_generation,
+            queue_len,
+        ) = {
             let state = &self.playback.read(cx).state;
             let track = state.track().cloned();
             let loading = state.load.track.is_some();
@@ -930,14 +1297,44 @@ impl CadenceView {
                 loading,
                 show_pause,
                 position,
-                state
+                state.current_track,
+                state.load.track,
+                state.queue_generation,
+                state.queue.as_ref().map_or(0, |queue| queue.tracks.len()),
+            )
+        };
+        if self.mini_queue_expanded {
+            let key = (queue_generation, queue_len);
+            if self.mini_queue_snapshot.is_none() || self.mini_queue_snapshot_key != Some(key) {
+                let tracks = self
+                    .playback
+                    .read(cx)
+                    .state
                     .queue
                     .as_ref()
                     .map(|queue| queue.tracks.clone())
-                    .unwrap_or_default(),
-                state.current_track,
-            )
-        };
+                    .unwrap_or_default();
+                self.mini_queue_snapshot = Some(Rc::new(tracks));
+                self.mini_queue_snapshot_key = Some(key);
+            }
+        } else {
+            self.mini_queue_snapshot = None;
+            self.mini_queue_snapshot_key = None;
+        }
+        if self.mini_queue_expanded && self.mini_scroll_to_current {
+            let valid_current = current_index.filter(|index| *index < queue_len);
+            if queue_len > 0 {
+                let target = valid_current.unwrap_or(0);
+                let strategy = if valid_current.is_some() {
+                    ScrollStrategy::Center
+                } else {
+                    ScrollStrategy::Top
+                };
+                self.mini_queue_scroll.scroll_to_item(target, strategy);
+            }
+            self.mini_scroll_to_current = false;
+        }
+
         let has_track = track.is_some();
         let browsed_empty = self
             .browser
@@ -947,37 +1344,44 @@ impl CadenceView {
             .delegate()
             .tracks()
             .is_empty();
-        let (lyric_text, lyric_secondary) = match track.as_ref() {
+        let (lyric_text, lyric_secondary, lyric_active) = match track.as_ref() {
             Some(track) => self.mini_lyric_lines(&track.mid, position, cx),
-            None => ("尚未播放".to_owned(), Some("选择歌曲开始播放".to_owned())),
+            None => (
+                "尚未播放".to_owned(),
+                Some("选择歌曲开始播放".to_owned()),
+                false,
+            ),
         };
         let title_text = track
             .as_ref()
             .map(|track| track.title.clone())
             .unwrap_or_else(|| "Cadence".to_owned());
-        let artist_text = track
-            .as_ref()
-            .map(|track| track.artists.clone())
-            .unwrap_or_default();
         let palette = self.preferences.read(cx).color_theme.palette();
         let icon_foreground = palette.foreground;
         let icon_accent = palette.primary;
         let primary_foreground = palette.primary_foreground;
         let muted = theme.muted_foreground;
         let active_row_bg = theme.muted;
-        let hover_row_bg = theme.muted.opacity(0.6);
+        let queue_hover_bg = theme.muted.opacity(0.6);
+        let queue_focus_bg = theme.muted;
 
-        let queue_button = Button::new("mini-queue-toggle")
-            .ghost()
-            .rounded(px(8.))
+        let queue_button = div()
+            .id("mini-queue-toggle")
+            .track_focus(&self.mini_queue_button_focus)
+            .tab_index(0)
+            .role(Role::Button)
+            .aria_label("播放队列")
+            .aria_expanded(self.mini_queue_expanded)
             .size(px(30.))
-            .p_0()
-            .tooltip(if self.mini_queue_expanded {
-                "收起播放队列"
-            } else {
-                "播放队列"
-            })
-            .when(self.mini_queue_expanded, |button| button.bg(theme.muted))
+            .flex_shrink_0()
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .when(self.mini_queue_expanded, |this| this.bg(theme.muted))
+            .hover(move |style| style.bg(queue_hover_bg))
+            .focus(move |style| style.bg(queue_focus_bg))
             .child(div().w(px(20.)).flex().justify_center().child(media_icon(
                 MediaIcon::Playlist,
                 if self.mini_queue_expanded {
@@ -996,6 +1400,7 @@ impl CadenceView {
             .size(px(30.))
             .p_0()
             .tooltip("退出迷你模式")
+            .accessibility_label("退出迷你模式")
             .child(div().w(px(20.)).flex().justify_center().child(media_icon(
                 MediaIcon::WindowRestore,
                 icon_foreground,
@@ -1010,10 +1415,18 @@ impl CadenceView {
             .items_center()
             .gap(px(6.))
             .child(
-                v_flex()
+                div()
+                    .id("mini-title-strip")
                     .flex_1()
                     .min_w_0()
-                    .gap(px(1.))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .when(client_decorations, |this| {
+                        this.on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.start_window_move();
+                        })
+                    })
                     .child(
                         div()
                             .id("mini-track-title")
@@ -1022,17 +1435,7 @@ impl CadenceView {
                             .font_medium()
                             .text_sm()
                             .child(title_text),
-                    )
-                    .when(!artist_text.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(artist_text),
-                        )
-                    }),
+                    ),
             )
             .child(queue_button)
             .child(exit_button);
@@ -1052,7 +1455,11 @@ impl CadenceView {
                     .text_center()
                     .truncate()
                     .text_sm()
-                    .text_color(if has_track { theme.foreground } else { muted })
+                    .text_color(if lyric_active {
+                        theme.foreground
+                    } else {
+                        muted
+                    })
                     .child(lyric_text),
             )
             .when_some(lyric_secondary, |this, text| {
@@ -1129,8 +1536,8 @@ impl CadenceView {
                     })),
             );
 
-        let queue_panel = self.mini_queue_expanded.then(|| {
-            let body: AnyElement = if tracks.is_empty() {
+        let queue_panel = if self.mini_queue_expanded && queue_height > px(0.) {
+            let body: AnyElement = if queue_len == 0 {
                 div()
                     .flex_1()
                     .flex()
@@ -1140,64 +1547,139 @@ impl CadenceView {
                     .text_color(muted)
                     .child("播放队列为空")
                     .into_any_element()
-            } else {
-                let rows = tracks
-                    .iter()
-                    .enumerate()
-                    .map(|(index, track)| {
-                        let selected = current_index == Some(index);
-                        let title = track.title.clone();
-                        let artists = track.artists.clone();
-                        div()
-                            .id(format!("mini-queue-row-{index}"))
-                            .w_full()
-                            .h(px(28.))
-                            .px(px(8.))
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .cursor_pointer()
-                            .when(selected, |this| this.bg(active_row_bg))
-                            .hover(move |style| style.bg(hover_row_bg))
-                            .child(div().flex_1().min_w_0().truncate().text_sm().child(title))
-                            .child(
-                                div()
-                                    .max_w(px(120.))
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(artists),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.playback.update(cx, |playback, cx| {
-                                    playback.start_playback(index, Duration::ZERO, None, true, cx);
-                                });
-                                cx.notify();
-                            }))
-                    })
-                    .collect::<Vec<_>>();
-                v_flex()
-                    .id("mini-queue-list")
-                    .w_full()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.mini_queue_scroll)
-                    .children(rows)
-                    .into_any_element()
-            };
-            v_flex()
+            } else if let Some(snapshot) = self.mini_queue_snapshot.as_ref() {
+                let tracks = Rc::clone(snapshot);
+                let playback = self.playback.clone();
+                let scroll_handle = self.mini_queue_scroll.clone();
+                let foreground = theme.foreground;
+                uniform_list(
+                    ("mini-queue-list", queue_generation),
+                    queue_len,
+                    move |range, _window, _cx| {
+                        range
+                            .filter_map(|index| {
+                                let track = tracks.get(index)?;
+                                let selected = current_index == Some(index);
+                                let loading_row = loading_index == Some(index);
+                                let mid = track.mid.clone();
+                                let title = track.title.clone();
+                                let artists = track.artists.clone();
+                                let label = if artists.trim().is_empty() {
+                                    title.clone()
+                                } else {
+                                    format!("{title} - {artists}")
+                                };
+                                let playback = playback.clone();
+                                Some(
+                                    Button::new(("mini-queue-row", index))
+                                        .ghost()
+                                        .rounded(px(6.))
+                                        .w_full()
+                                        .h(px(28.))
+                                        .p_0()
+                                        .px(px(8.))
+                                        .when(selected, |this| this.bg(active_row_bg))
+                                        .accessibility_label(label)
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .w(px(14.))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .justify_center()
+                                                        .when(loading_row, |this| {
+                                                            this.child(media_icon(
+                                                                MediaIcon::Loading,
+                                                                icon_accent,
+                                                                px(12.),
+                                                            ))
+                                                        })
+                                                        .when(!loading_row && selected, |this| {
+                                                            this.child(media_icon(
+                                                                MediaIcon::Play,
+                                                                icon_accent,
+                                                                px(12.),
+                                                            ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_sm()
+                                                        .text_color(foreground)
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .max_w(px(120.))
+                                                        .flex_shrink_0()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .text_color(muted)
+                                                        .child(artists),
+                                                ),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            let mid = mid.clone();
+                                            playback.update(cx, |playback, cx| {
+                                                let Some(index) =
+                                                    playback.state.queue.as_ref().and_then(
+                                                        |queue| {
+                                                            queue
+                                                                .tracks
+                                                                .iter()
+                                                                .position(|track| track.mid == mid)
+                                                        },
+                                                    )
+                                                else {
+                                                    return;
+                                                };
+                                                if playback.state.current_track == Some(index) {
+                                                    return;
+                                                }
+                                                playback.start_playback(
+                                                    index,
+                                                    Duration::ZERO,
+                                                    None,
+                                                    true,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                )
+                .track_scroll(&scroll_handle)
                 .w_full()
-                .h(px(MINI_QUEUE_PANEL_HEIGHT))
-                .flex_shrink_0()
-                .rounded(px(8.))
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.group_box)
-                .p_1()
-                .child(body)
-        });
+                .flex_1()
+                .min_h_0()
+                .into_any_element()
+            } else {
+                div().into_any_element()
+            };
+            Some(
+                v_flex()
+                    .w_full()
+                    .h(queue_height)
+                    .flex_shrink_0()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.group_box)
+                    .p_1()
+                    .child(body),
+            )
+        } else {
+            None
+        };
 
         let root = v_flex()
             .relative()
@@ -1207,15 +1689,21 @@ impl CadenceView {
             .font(self.preferences.read(cx).fonts.ui.clone())
             .bg(theme.background)
             .text_color(theme.foreground)
-            .pt(if client_decorations { px(34.) } else { px(8.) })
+            .pt(px(top_padding))
             .px(px(12.))
-            .pb(px(8.))
-            .gap(px(6.))
-            .child(top_row)
-            .child(lyrics_area)
-            .child(controls_row);
+            .pb(px(MINI_BOTTOM_PADDING))
+            .child(
+                v_flex()
+                    .w_full()
+                    .h(player_height)
+                    .flex_shrink_0()
+                    .gap(px(6.))
+                    .child(top_row)
+                    .child(lyrics_area)
+                    .child(controls_row),
+            );
         let root = if let Some(panel) = queue_panel {
-            root.child(panel)
+            root.gap(px(MINI_QUEUE_GAP)).child(panel)
         } else {
             root
         };
@@ -1330,19 +1818,14 @@ impl Render for CadenceView {
         div()
             .relative()
             .size_full()
+            .track_focus(&self.root_focus)
             .child(self.render_background(cx))
             .child(content)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if event.is_held
-                    || event.keystroke.key != "space"
-                    || event.keystroke.modifiers.modified()
-                    || this.account.read(cx).state != AccountState::SignedIn
-                    || window.has_focused_input(cx)
-                {
-                    return;
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let signed_in = this.account.read(cx).state == AccountState::SignedIn;
+                if handle_root_key_down(event, this.mini_mode, signed_in, window, cx) {
+                    this.handle_player_action(&PlayerAction::TogglePlayback, window, cx);
                 }
-                this.handle_player_action(&PlayerAction::TogglePlayback, window, cx);
-                cx.stop_propagation();
             }))
             .into_any_element()
     }

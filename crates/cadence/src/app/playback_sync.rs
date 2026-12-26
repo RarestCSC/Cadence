@@ -244,13 +244,21 @@ impl Playback {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
+        let mut position_changed = false;
         if self.state.load.track.is_none() && self.state.started {
-            self.state.position = self
+            let position = self
                 .state
                 .audio
                 .as_deref()
                 .map(AudioPlayer::position)
                 .unwrap_or_default();
+            if self.state.position != position {
+                self.state.position = position;
+                position_changed = true;
+            }
+        }
+        if position_changed {
+            cx.emit(PlaybackEvent::PositionTick);
         }
 
         let ended = self.state.started
