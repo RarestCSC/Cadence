@@ -49,6 +49,7 @@ pub(super) enum PlayerAction {
     ToggleMute,
     Quality(Quality),
     ToggleQuality,
+    ToggleMiniMode,
     Volume { value: f32, persist: bool },
 }
 
@@ -573,6 +574,24 @@ impl Render for PlayerControlsView {
                                     .on_click(
                                         cx.listener(|_, _, _, cx| cx.emit(PlayerAction::Repeat)),
                                     ),
+                            )
+                            .child(
+                                Button::new("mini-mode-toggle")
+                                    .ghost()
+                                    .rounded(px(999.))
+                                    .size(px(44.))
+                                    .p_0()
+                                    .tooltip("迷你模式")
+                                    .child(div().w(px(28.)).flex().justify_center().child(
+                                        media_icon(
+                                            MediaIcon::WindowRestore,
+                                            icon_foreground,
+                                            px(18.),
+                                        ),
+                                    ))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(PlayerAction::ToggleMiniMode)
+                                    })),
                             ),
                     ),
             )
@@ -692,6 +711,9 @@ impl CadenceView {
                 self.quality_menu_open = !self.quality_menu_open;
                 self.account_menu_open = false;
                 cx.notify();
+            }
+            PlayerAction::ToggleMiniMode => {
+                self.set_mini_mode(!self.mini_mode, window, cx);
             }
             PlayerAction::Volume { value, persist } => {
                 self.playback

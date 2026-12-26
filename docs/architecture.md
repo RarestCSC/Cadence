@@ -25,6 +25,7 @@
 | [lyrics](../crates/cadence/src/app/lyrics.rs) | LRC/QRC 解析、翻译和注音对齐 |
 | [lyrics_view](../crates/cadence/src/app/lyrics_view.rs) | `LyricsView` 拥有排版缓存、逐字高亮、滚动、封面过渡、窗口手势和显示帧调度 |
 | [app/settings](../crates/cadence/src/app/settings.rs) | `SettingsPage` 拥有输入草稿、滚动位置和输入订阅；发出 `SettingsAction`，由根视图协调缓存、字体和窗口等即时效果 |
+| [music_transfer](../crates/cadence/src/music_transfer.rs)、[music_match](../crates/cadence/src/music_match.rs)、[music_transfer_store](../crates/cadence/src/music_transfer_store.rs)、[app/music_transfer](../crates/cadence/src/app/music_transfer.rs) | 跨平台歌曲/歌单引用、能力矩阵、候选评分与预览、任务状态恢复及 `music-transfer.json` 原子存储；应用侧编排 QQ 快照导入、只读预览和小月迁移入口 |
 
 [preferences](../crates/cadence/src/app/preferences.rs) 的 `Preferences` 实体持有已提交的 `AppSettings`、字体、主题和唯一的设置写入队列。窗口大小、播放快照等仅供保存的数据变化不会通知所有偏好读取者。
 
@@ -47,6 +48,18 @@
 主窗口内容四角使用 `WINDOW_CORNER_RADIUS=12`：背景层、主视图、侧栏左上和播放栏底部各自圆角，窗口背景保持透明，因此四角能看到桌面。载入歌词页时封面背景图同样按顶部两角裁切。gpui-component 的 CSD 边框与阴影原本按矩形绘制，`vendor/gpui-component` 的 `window_border` 补丁把圆角半径改为 12px 并补齐底部两角，使外缘与内容一致。导航栏头像左侧提供设置按钮，发出 `NavigationAction::Settings`。
 
 窗口尺寸由 `observe_window_bounds` 写入 `AppSettings::window_size`（外部窗口尺寸）；关闭窗口时根视图保存偏好，重新打开或下次启动时 `initial_window_size` 按上次尺寸创建窗口。退出应用时 `shutdown` 仍会再保存一次，覆盖关窗后未退出的情况。
+
+### 迷你模式与快捷键
+
+普通视图在播放控制区提供迷你模式按钮，`CadenceView::mini_mode` 开启后窗口缩小为小长方形（不是托盘），只显示当前歌名、歌词片段和上一首/播放暂停/下一首控件；右侧播放队列按钮在下方展开或收起队列面板。迷你窗口高度随队列面板调整，窗口大小观察在迷你模式下不写回 `settings.json`，退出迷你模式恢复进入前尺寸。主窗口最小尺寸允许缩小到迷你尺寸，但普通启动尺寸仍按原桌面下限约束。
+
+根视图监听空格键并转换为现有 `PlayerAction::TogglePlayback`；仅在未登录界面之外、非按住重复且没有文字输入框聚焦时触发。迷你模式、空格快捷键都不改变 LX 音源播放链路与 UI 品牌。
+
+### 音乐迁移边界与数据生命周期
+
+迁移模型使用 `(platform_id, track_id)` 作为稳定歌曲键，`PlatformTrackRef.private_data` 只用于未来目标平台所需的非过期引用。能力矩阵只列出当前客户端真实接入的接口：QQ 当前可读取歌单和目录、可修改单曲喜欢状态，但没有经过验证的歌单创建/任意曲目写入接口，因此可执行来源×目标组合为空；`confirm` 会明确返回不可用而不伪造写入成功。
+
+歌单快照与迁移任务独立保存在配置目录 `music-transfer.json`，不写入 `settings.json`。文件使用显式格式版本、字段 serde 默认值和同目录临时文件 rename 替换；读取损坏或未来版本文件时保留原文件并阻止覆盖。QQ 导入复用 `request_playlist_page`（强制刷新、分页偏移去重），只有全部分页成功且账号未切换后才替换本地快照。预览只调用只读搜索并按精确平台 id、归一化标题、歌手集合与时长评分；缺少时长、歌手冲突或大时长差异会降低置信度，多候选保持歧义，不自动写入。若写入崩溃/退出，`recover_interrupted_jobs` 将进行中的任务标为部分失败、未确认曲目标为待核实，避免重复添加；写入计划只包含尚未成功且去重后的目标引用。
 
 ### GPUI 依赖
 

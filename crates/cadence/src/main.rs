@@ -11,6 +11,9 @@ mod library;
 mod lyrics_cache;
 #[cfg(target_os = "linux")]
 mod mpris;
+mod music_match;
+mod music_transfer;
+mod music_transfer_store;
 mod player;
 mod runtime;
 mod settings;
@@ -35,6 +38,9 @@ const DEFAULT_WINDOW_WIDTH: f32 = 1080.;
 const DEFAULT_WINDOW_HEIGHT: f32 = 680.;
 const MIN_WINDOW_WIDTH: f32 = 800.;
 const MIN_WINDOW_HEIGHT: f32 = 600.;
+// 迷你模式窗口可以缩小到普通窗口以下；普通窗口初始尺寸仍由上面的下限约束。
+const MINI_MIN_WINDOW_WIDTH: f32 = 340.;
+const MINI_MIN_WINDOW_HEIGHT: f32 = 170.;
 const INACTIVE_WINDOW_FRAME_INTERVAL: Duration = Duration::from_millis(40);
 
 fn initial_window_size(window_size: Option<PersistedWindowSize>, cx: &App) -> Size<Pixels> {
@@ -70,7 +76,7 @@ fn main_window_options(
             WindowBackgroundAppearance::Opaque
         },
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
+        window_min_size: Some(size(px(MINI_MIN_WINDOW_WIDTH), px(MINI_MIN_WINDOW_HEIGHT))),
         inactive_frame_interval: Some(INACTIVE_WINDOW_FRAME_INTERVAL),
         app_id: Some("cadence".to_owned()),
         window_decorations: Some(match decoration {

@@ -47,6 +47,10 @@ impl ApiError {
     pub(crate) fn upstream(message: impl Into<String>) -> Self {
         Self(StatusCode::BAD_GATEWAY, message.into())
     }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self(StatusCode::CONFLICT, message.into())
+    }
 }
 
 pub(crate) type ApiResult = Result<Value, ApiError>;
@@ -81,9 +85,29 @@ pub(crate) enum Command {
     Playlists,
     PlaylistTracks(String),
     PlayTrack(TrackSelection),
-    Queue { track_id: String, next: bool },
-    Search { query: String, limit: u64 },
+    Queue {
+        track_id: String,
+        next: bool,
+    },
+    Search {
+        query: String,
+        limit: u64,
+    },
     Lyrics,
+    TransferCapabilities,
+    TransferStatus {
+        job_id: Option<String>,
+    },
+    TransferImport {
+        playlist_id: String,
+    },
+    TransferPreview {
+        playlist_id: String,
+        target_platform: String,
+    },
+    TransferConfirm {
+        job_id: String,
+    },
 }
 
 pub(crate) type Job = (Command, oneshot::Sender<ApiResult>);
@@ -362,6 +386,56 @@ async fn handle(request: Request<Incoming>, token: &str, sender: &mpsc::Sender<J
             Command::Queue {
                 track_id: nonempty(&track_id, "track_id")?,
                 next,
+            }
+        }
+        (&Method::GET, "/transfer/capabilities") => Command::TransferCapabilities,
+        (&Method::GET, "/transfer/status") => {
+            let mut job_id = None;
+            for (name, value) in
+                form_urlencoded::parse(parts.uri.query().unwrap_or_default().as_bytes())
+            {
+                if name.as_ref() == "job_id" {
+                    job_id = Some(nonempty(&value, "job_id")?);
+                }
+            }
+            Command::TransferStatus { job_id }
+        }
+        (&Method::POST, "/transfer/import") => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Body {
+                playlist_id: String,
+            }
+            let Body { playlist_id } = read_json(body).await?;
+            Command::TransferImport {
+                playlist_id: nonempty(&playlist_id, "playlist_id")?,
+            }
+        }
+        (&Method::POST, "/transfer/preview") => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Body {
+                playlist_id: String,
+                target_platform: String,
+            }
+            let Body {
+                playlist_id,
+                target_platform,
+            } = read_json(body).await?;
+            Command::TransferPreview {
+                playlist_id: nonempty(&playlist_id, "playlist_id")?,
+                target_platform: nonempty(&target_platform, "target_platform")?,
+            }
+        }
+        (&Method::POST, "/transfer/confirm") => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Body {
+                job_id: String,
+            }
+            let Body { job_id } = read_json(body).await?;
+            Command::TransferConfirm {
+                job_id: nonempty(&job_id, "job_id")?,
             }
         }
         _ => return Err(ApiError::missing("接口不存在")),

@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::CadenceView;
+use super::music_transfer::execute_transfer;
 use super::navigation::lock_resource;
 use super::playback::{Playback, PlaybackEvent};
 use super::playlists::{PlaylistPageKey, request_playlist_page};
@@ -55,6 +56,16 @@ async fn execute(
     view: &Entity<CadenceView>,
     cx: &mut gpui::AsyncApp,
 ) -> ApiResult {
+    if matches!(
+        &command,
+        Command::TransferCapabilities
+            | Command::TransferStatus { .. }
+            | Command::TransferImport { .. }
+            | Command::TransferPreview { .. }
+            | Command::TransferConfirm { .. }
+    ) {
+        return execute_transfer(command, view, cx).await;
+    }
     let playback = cx.update(|cx| view.read(cx).playback.clone());
     let command = match command {
         Command::Status => return cx.update(|cx| Ok(status(view, cx))),

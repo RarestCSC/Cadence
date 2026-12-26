@@ -18,7 +18,18 @@
 6. 支持自定义毛玻璃背景图片，可调模糊半径与面板不透明度，歌单、搜索和歌手页共用同一套玻璃背景；
 7. 支持托盘，关闭窗口后仍在后台播放；
 8. 记住上次窗口尺寸，启动时沿用；
-9. 不依赖 WebView，运行流畅、占用较低。
+9. 不依赖 WebView，运行流畅、占用较低；
+10. 空格键暂停/播放（文字输入框聚焦时不触发）；
+11. 支持迷你模式：窗口缩小为小长方形，只显示歌名、歌词与播放控件，右侧播放队列按钮可在下方展开或收起队列；
+12. 支持导入 QQ 音乐歌单快照并在本地生成迁移匹配预览；目标平台尚无经验证的歌单写入接口时，确认写入会明确提示不可用。
+
+## 音乐迁移与本地数据（实验性）
+
+- 迁移功能只使用当前已登录的 QQ 音乐账号读取歌单和曲目目录；导入会完整读取全部分页，登录失效、分页失败或返回重复页时不会覆盖已有快照。
+- 导入歌单和迁移任务保存在配置目录（Linux 通常为 `~/.config/cadence/`）的 `music-transfer.json`，与 `settings.json` 分开；文件带格式版本，使用同目录临时文件原子替换，旧数据缺省字段按默认值读取。
+- 当前能力矩阵来自已接入的真实接口：QQ 音乐支持歌单读取、目录搜索和单曲喜欢，但没有经验证的歌单创建或曲目写入接口，因此不支持把歌曲确认写入目标歌单；预览只进行只读搜索匹配。匹配保留候选、分数与低置信原因，缺少时长或同名不同歌手不会自动合并。
+- 小月本机接口沿用 `127.0.0.1:17631`、Bearer token、8 KiB 请求体上限与统一 `{ok,data}` / `{ok:false,error}` 响应；新增 `GET /transfer/capabilities`、`GET /transfer/status[?job_id=...]`、`POST /transfer/import`、`POST /transfer/preview`、`POST /transfer/confirm`。响应不包含登录凭据、Bearer token、平台私有数据或过期播放地址。
+- 若上次写入在进行中退出，重启后会把未确认曲目标为“待核实”而不是假设成功，也不会自动重放。
 
 ## 项目结构
 
@@ -60,7 +71,7 @@ cargo clippy --locked -p cadence --all-targets
 打包 deb（使用系统自带的 `dpkg-deb`，不需要 nfpm）：
 
 ```bash
-packaging/build-deb.sh 0.2.0 amd64 dist
+packaging/build-deb.sh 0.3.0 amd64 dist
 ```
 
 `packaging/build-packages.sh` 仍保留 nfpm 的 deb/rpm/Arch 全量流程。
@@ -70,7 +81,7 @@ packaging/build-deb.sh 0.2.0 amd64 dist
 构建 deb 后安装：
 
 ```bash
-sudo apt install ./dist/cadence-v0.2.0-linux-amd64.deb
+sudo apt install ./dist/cadence-v0.3.0-linux-amd64.deb
 ```
 
 也可以直接运行 `./target/release/cadence`。安装后可从应用菜单或终端运行 `cadence`。
