@@ -2,14 +2,18 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
-use cadence_api::{PlaylistPage, ProtocolClient};
+use cadence_api::{PlaylistPage, ProtocolClient, Track, UserPlaylist, UserPlaylistId};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ResizableState, h_resizable,
+    ActiveTheme as _, ResizableState, Selectable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, h_resizable,
     input::InputState,
     list::ListState,
     resizable_panel,
+    scroll::ScrollableElement as _,
     table::{TableEvent, TableState},
     v_flex,
 };
@@ -21,10 +25,12 @@ use super::{
     artist::ArtistPageState,
     charts::ChartsPageState,
     home::HomePageState,
+    music_transfer::{MusicTransfer, encode_playlist_id, import_qq_snapshot},
     navigation::{self, MainContent, NavigationHistory, PageResourceCache},
     navigation_view::{
         NavigationAction, NavigationInput, NavigationView, SelectPlaylist, SidebarView,
     },
+    page_horizontal_padding,
     playback::{Playback, PlaybackEvent},
     playlists::{PlaylistPageKey, PlaylistPageState},
     preferences::Preferences,
@@ -33,10 +39,13 @@ use super::{
 };
 use crate::{
     library::{
-        PlaylistListDelegate, SearchCardGridDelegate, TrackTableDelegate, TrackTableEvent,
-        TrackTableSource,
+        PlaylistListDelegate, SearchCardGridDelegate, SidebarAction, SidebarPlaylistTarget,
+        TrackTableDelegate, TrackTableEvent, TrackTableSource, local_playlist_key,
+        sidebar_key_is_fixed,
     },
-    settings::LibraryCache,
+    local_playlists::{LocalPlaylists, LocalTrack, unix_timestamp_secs},
+    runtime::RUNTIME,
+    settings::{LibraryCache, SidebarPlaylistLayout},
     singleflight::SingleFlight,
 };
 
@@ -47,6 +56,30 @@ pub(super) enum BrowserEvent {
     ToggleMiniMode,
     Logout,
     Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum LocalTransferSource {
+    QqSnapshot {
+        snapshot_id: String,
+        account_id: u64,
+        imported_at: u64,
+        source_playlist_id: String,
+    },
+    LocalCopy {
+        source_id: String,
+        revision: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct LocalTransferPreview {
+    pub(super) source: LocalTransferSource,
+    pub(super) source_title: String,
+    pub(super) tracks: Vec<LocalTrack>,
+    pub(super) target_playlist_id: Option<String>,
+    pub(super) new_title: String,
+    pub(super) duplicates: usize,
 }
 
 pub(super) struct BrowserView {
@@ -67,6 +100,7 @@ pub(super) struct BrowserView {
     pub(super) search_card_grid: Entity<ListState<SearchCardGridDelegate>>,
     pub(super) artist_album_grid: Entity<ListState<SearchCardGridDelegate>>,
     pub(super) search_input: Entity<InputState>,
+    pub(super) local_title_input: Entity<InputState>,
     pub(super) library_cache: LibraryCache,
     pub(super) page_resource_cache: PageResourceCache,
     pub(super) liked_tracks: HashMap<String, bool>,
@@ -76,6 +110,10 @@ pub(super) struct BrowserView {
     pub(super) preferences: Entity<Preferences>,
     pub(super) playback: Entity<Playback>,
     pub(super) protocol_client: Option<ProtocolClient>,
+    pub(super) local_playlists: Entity<LocalPlaylists>,
+    pub(super) local_transfer_preview: Option<LocalTransferPreview>,
+    pub(super) pending_local_add_track: Option<Track>,
+    pub(super) music_transfer: Entity<MusicTransfer>,
     settings_page: Entity<SettingsPage>,
     navigation_view: Entity<NavigationView>,
     sidebar_view: Entity<SidebarView>,
@@ -97,16 +135,27 @@ impl BrowserView {
         preferences: Entity<Preferences>,
         playback: Entity<Playback>,
         settings_page: Entity<SettingsPage>,
+        music_transfer: Entity<MusicTransfer>,
         cx: &mut Context<Self>,
     ) -> Self {
         let history_limit = preferences.read(cx).settings.navigation_history_limit;
         let protocol_client = playback.read(cx).protocol_client.clone();
         let playlist_page_requests = playback.read(cx).playlist_page_requests.clone();
-        let playlist_list =
-            cx.new(|cx| ListState::new(PlaylistListDelegate::new(), window, cx).searchable(false));
+        let local_playlists = cx.new(|_| LocalPlaylists::load());
+        let (sidebar_action_sender, mut sidebar_action_receiver) =
+            mpsc::unbounded_channel::<SidebarAction>();
+        let delegate_sender = sidebar_action_sender.clone();
+        let playlist_list = cx.new(|cx| {
+            ListState::new(PlaylistListDelegate::new(delegate_sender), window, cx).searchable(false)
+        });
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("想播放什么？")
+                .context_menu(false)
+        });
+        let local_title_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入新的歌单名称")
                 .context_menu(false)
         });
         // Delegate 只发出交互/补页信号；这里把信号接回应用实体，避免控件直接管理网络状态。
@@ -185,11 +234,28 @@ impl BrowserView {
         });
         let navigation_view =
             cx.new(|cx| NavigationView::new(account.clone(), search_input.clone(), cx));
-        let sidebar_view =
-            cx.new(|cx| SidebarView::new(preferences.clone(), playlist_list.clone(), cx));
+        let sidebar_view = cx.new(|cx| {
+            SidebarView::new(
+                preferences.clone(),
+                playlist_list.clone(),
+                sidebar_action_sender,
+                cx,
+            )
+        });
         let subscriptions = vec![
-            cx.observe(&preferences, |_, _, cx| cx.notify()),
-            cx.observe(&account, |_, _, cx| cx.notify()),
+            cx.observe(&preferences, |this, _, cx| {
+                this.sync_sidebar_layouts(cx);
+                cx.notify();
+            }),
+            cx.observe(&account, |this, _, cx| {
+                this.refresh_local_playlists(cx);
+                this.sync_sidebar_layouts(cx);
+                cx.notify();
+            }),
+            cx.observe(&local_playlists, |this, _, cx| {
+                this.refresh_local_playlists(cx);
+                cx.notify();
+            }),
             cx.observe(&playback, |this, _, cx| {
                 this.sync_table_playback_state(cx);
                 cx.notify();
@@ -282,6 +348,13 @@ impl BrowserView {
                             this.playback
                                 .update(cx, |playback, cx| playback.toggle_playback(cx));
                         }
+                        TrackTableEvent::AddToLocal(track) => {
+                            this.pending_local_add_track = Some(track);
+                            cx.notify();
+                        }
+                        TrackTableEvent::RemoveLocalTrack(row) => {
+                            this.remove_selected_local_track(row, cx);
+                        }
                     })
                 });
             }
@@ -293,6 +366,10 @@ impl BrowserView {
             preferences,
             playback,
             protocol_client,
+            local_playlists,
+            local_transfer_preview: None,
+            pending_local_add_track: None,
+            music_transfer,
             settings_page,
             navigation_view,
             sidebar_view,
@@ -314,6 +391,7 @@ impl BrowserView {
             search_card_grid,
             artist_album_grid,
             search_input,
+            local_title_input,
             library_cache: LibraryCache::default(),
             page_resource_cache: PageResourceCache::default(),
             liked_tracks: HashMap::new(),
@@ -327,6 +405,16 @@ impl BrowserView {
             render_count: 0,
         };
         view.attach_window(window, cx);
+        view.refresh_local_playlists(cx);
+        view.sync_sidebar_layouts(cx);
+        cx.spawn(async move |this, cx| {
+            while let Some(action) = sidebar_action_receiver.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    this.handle_sidebar_action(action, cx);
+                });
+            }
+        })
+        .detach();
         view
     }
 
@@ -337,7 +425,7 @@ impl BrowserView {
                 &self.sidebar_view,
                 window,
                 |this, _, event: &SelectPlaylist, window, cx| {
-                    this.select_playlist(event.0, window, cx)
+                    this.select_sidebar_playlist(event.0.clone(), window, cx)
                 },
             ),
             cx.subscribe_in(
@@ -381,6 +469,1002 @@ impl BrowserView {
             }
         })
         .detach();
+    }
+}
+
+impl BrowserView {
+    pub(super) fn refresh_local_playlists(&mut self, cx: &mut Context<Self>) {
+        let playlists = {
+            let local = self.local_playlists.read(cx);
+            local
+                .state
+                .playlists
+                .iter()
+                .map(|playlist| playlist.as_user_playlist())
+                .collect::<Vec<_>>()
+        };
+        self.playlist_list.update(cx, |list, cx| {
+            list.delegate_mut().set_local_playlists(playlists);
+            cx.notify();
+        });
+        if self.main_content == MainContent::Playlist
+            && let Some(UserPlaylistId::Local { id }) =
+                self.playlist.selected.as_ref().map(|playlist| &playlist.id)
+        {
+            let id = id.clone();
+            if self.local_playlists.read(cx).local_playlist(&id).is_some() {
+                self.reload_local_playlist_page(&id, cx);
+            }
+        }
+    }
+
+    pub(super) fn sync_sidebar_layouts(&mut self, cx: &mut Context<Self>) {
+        let account_id = self.account.read(cx).id();
+        let (cloud, local) = {
+            let preferences = self.preferences.read(cx);
+            let local = preferences.settings.sidebar_playlist_layouts.local.clone();
+            let cloud = account_id
+                .and_then(|account_id| {
+                    preferences
+                        .settings
+                        .sidebar_playlist_layouts
+                        .accounts
+                        .get(&account_id)
+                        .cloned()
+                })
+                .unwrap_or_default();
+            (cloud, local)
+        };
+        self.playlist_list.update(cx, |list, cx| {
+            let delegate = list.delegate_mut();
+            delegate.set_account_id(account_id);
+            delegate.set_layouts(cloud, local);
+            cx.notify();
+        });
+    }
+
+    pub(super) fn persist_sidebar_layout(
+        &mut self,
+        local_group: bool,
+        layout: SidebarPlaylistLayout,
+        cx: &mut Context<Self>,
+    ) {
+        let account_id = self.account.read(cx).id();
+        if !local_group && account_id.is_none() {
+            return;
+        }
+        self.preferences.update(cx, |preferences, cx| {
+            if local_group {
+                preferences.settings.sidebar_playlist_layouts.local = layout;
+            } else if let Some(account_id) = account_id {
+                preferences
+                    .settings
+                    .sidebar_playlist_layouts
+                    .accounts
+                    .insert(account_id, layout);
+            }
+            preferences.save();
+            cx.notify();
+        });
+        self.sync_sidebar_layouts(cx);
+    }
+
+    pub(super) fn handle_sidebar_action(&mut self, action: SidebarAction, cx: &mut Context<Self>) {
+        match action {
+            SidebarAction::ToggleManagement => {
+                self.playlist_list.update(cx, |list, cx| {
+                    let delegate = list.delegate_mut();
+                    let next = !delegate.management_mode();
+                    delegate.set_management_mode(next);
+                    cx.notify();
+                });
+            }
+            SidebarAction::CreateLocalPlaylist => {
+                let _ = self.create_local_playlist(None, cx);
+            }
+            SidebarAction::RestoreAllHidden => {
+                let account_id = self.account.read(cx).id();
+                self.preferences.update(cx, |preferences, cx| {
+                    preferences
+                        .settings
+                        .sidebar_playlist_layouts
+                        .local
+                        .hidden_ids
+                        .clear();
+                    if let Some(account_id) = account_id
+                        && let Some(layout) = preferences
+                            .settings
+                            .sidebar_playlist_layouts
+                            .accounts
+                            .get_mut(&account_id)
+                    {
+                        layout.hidden_ids.clear();
+                    }
+                    preferences.save();
+                    cx.notify();
+                });
+                self.sync_sidebar_layouts(cx);
+            }
+            SidebarAction::ToggleHidden { .. }
+            | SidebarAction::MoveUp { .. }
+            | SidebarAction::MoveDown { .. } => {
+                let (target, account_id) = match &action {
+                    SidebarAction::ToggleHidden { target, account_id }
+                    | SidebarAction::MoveUp { target, account_id }
+                    | SidebarAction::MoveDown { target, account_id } => {
+                        (target.clone(), *account_id)
+                    }
+                    _ => unreachable!(),
+                };
+                if target.is_fixed() {
+                    return;
+                }
+                let local_group = target.is_local();
+                let current_account = self.account.read(cx).id();
+                if matches!(target, SidebarPlaylistTarget::Cloud(_))
+                    && (account_id.is_none() || account_id != current_account)
+                {
+                    return;
+                }
+                let keys = self
+                    .playlist_list
+                    .read(cx)
+                    .delegate()
+                    .playlist_order_keys(local_group);
+                let key = target.stable_key();
+                let Some(position) = keys.iter().position(|candidate| candidate == &key) else {
+                    return;
+                };
+                let mut layout = if local_group {
+                    self.preferences
+                        .read(cx)
+                        .settings
+                        .sidebar_playlist_layouts
+                        .local
+                        .clone()
+                } else {
+                    current_account
+                        .and_then(|account_id| {
+                            self.preferences
+                                .read(cx)
+                                .settings
+                                .sidebar_playlist_layouts
+                                .accounts
+                                .get(&account_id)
+                                .cloned()
+                        })
+                        .unwrap_or_default()
+                };
+                layout.ordered_ids = keys.clone();
+                match action {
+                    SidebarAction::ToggleHidden { .. } => {
+                        if let Some(index) = layout.hidden_ids.iter().position(|id| id == &key) {
+                            layout.hidden_ids.remove(index);
+                        } else {
+                            layout.hidden_ids.push(key);
+                        }
+                    }
+                    SidebarAction::MoveUp { .. } => {
+                        if position == 0 || sidebar_key_is_fixed(&keys[position - 1]) {
+                            return;
+                        }
+                        layout.ordered_ids.swap(position, position - 1);
+                    }
+                    SidebarAction::MoveDown { .. } => {
+                        if position + 1 >= keys.len() || sidebar_key_is_fixed(&keys[position + 1]) {
+                            return;
+                        }
+                        layout.ordered_ids.swap(position, position + 1);
+                    }
+                    _ => {}
+                }
+                self.persist_sidebar_layout(local_group, layout, cx);
+            }
+            SidebarAction::Drop {
+                from,
+                to,
+                account_id,
+            } => {
+                if from == to
+                    || from.is_local() != to.is_local()
+                    || from.is_fixed()
+                    || to.is_fixed()
+                {
+                    return;
+                }
+                let local_group = from.is_local();
+                let current_account = self.account.read(cx).id();
+                if !local_group && (account_id.is_none() || account_id != current_account) {
+                    return;
+                }
+                let keys = self
+                    .playlist_list
+                    .read(cx)
+                    .delegate()
+                    .playlist_order_keys(local_group);
+                let from_key = from.stable_key();
+                let to_key = to.stable_key();
+                let (Some(from_index), Some(to_index)) = (
+                    keys.iter().position(|key| key == &from_key),
+                    keys.iter().position(|key| key == &to_key),
+                ) else {
+                    return;
+                };
+                let mut ordered = keys;
+                let moved = ordered.remove(from_index);
+                let insert_at = if from_index < to_index {
+                    to_index.saturating_sub(1).min(ordered.len())
+                } else {
+                    to_index.min(ordered.len())
+                };
+                ordered.insert(insert_at, moved);
+                let mut layout = if local_group {
+                    self.preferences
+                        .read(cx)
+                        .settings
+                        .sidebar_playlist_layouts
+                        .local
+                        .clone()
+                } else {
+                    current_account
+                        .and_then(|account_id| {
+                            self.preferences
+                                .read(cx)
+                                .settings
+                                .sidebar_playlist_layouts
+                                .accounts
+                                .get(&account_id)
+                                .cloned()
+                        })
+                        .unwrap_or_default()
+                };
+                layout.ordered_ids = ordered;
+                self.persist_sidebar_layout(local_group, layout, cx);
+            }
+        }
+    }
+
+    pub(super) fn append_track_to_local(
+        &mut self,
+        playlist_id: &str,
+        track: &Track,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let local_track = LocalTrack::from_track(track);
+        let now = unix_timestamp_secs();
+        let result = self.local_playlists.update(cx, |store, cx| {
+            let result = store.append_tracks(playlist_id, [local_track], now, None);
+            if result.is_ok() {
+                cx.notify();
+            }
+            result
+        });
+        match result {
+            Ok(operation) => {
+                self.refresh_local_playlists(cx);
+                self.playback.update(cx, |_, cx| cx.notify());
+                cx.notify();
+                if operation.added == 0 && operation.duplicates > 0 {
+                    self.notify_error("该歌曲已在此本地歌单中，未重复添加", cx);
+                }
+                true
+            }
+            Err(error) => {
+                self.notify_error(format!("添加到本地歌单失败：{error:#}"), cx);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub(super) fn remove_selected_local_track(&mut self, row: usize, cx: &mut Context<Self>) {
+        let Some(UserPlaylistId::Local { id }) = self
+            .playlist
+            .selected
+            .as_ref()
+            .map(|playlist| playlist.id.clone())
+        else {
+            return;
+        };
+        let now = unix_timestamp_secs();
+        let result = self.local_playlists.update(cx, |store, cx| {
+            let result = store.remove_track(&id, row, now);
+            if result.is_ok() {
+                cx.notify();
+            }
+            result
+        });
+        match result {
+            Ok(_) => {
+                self.refresh_local_playlists(cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.notify_error(format!("移除本地歌单曲目失败：{error:#}"), cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn start_qq_import_to_local(
+        &mut self,
+        playlist: &UserPlaylist,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(credential) = self.account.read(cx).credential.clone() else {
+            self.notify_error("请先登录 QQ 音乐再导入歌单", cx);
+            return;
+        };
+        let Some(account_id) = self.account.read(cx).id() else {
+            self.notify_error("QQ 音乐登录已失效，请重新登录", cx);
+            return;
+        };
+        let Some(client) = self.protocol_client.clone() else {
+            self.notify_error("QQ 音乐客户端不可用", cx);
+            return;
+        };
+        let playlist_id = encode_playlist_id(&playlist.id);
+        let pages = self.playlist_page_requests.clone();
+        let task = RUNTIME.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_secs(30),
+                import_qq_snapshot(
+                    &client,
+                    &credential,
+                    pages,
+                    &playlist_id,
+                    account_id,
+                    unix_timestamp_secs(),
+                ),
+            )
+            .await
+            .map_err(|_| "导入 QQ 音乐歌单超时".to_owned())
+            .and_then(|result| result.map_err(|error| error.1))
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.account.read(cx).id() != Some(account_id) {
+                    this.notify_error("QQ 音乐账号已切换，导入已取消", cx);
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => {
+                        let source_title = snapshot.title.clone();
+                        let imported_at = snapshot.imported_at;
+                        let source_playlist_id = snapshot.source.playlist_id.clone();
+                        let tracks = snapshot
+                            .tracks
+                            .iter()
+                            .map(LocalTrack::from_transfer_track)
+                            .collect::<Vec<_>>();
+                        let snapshot_for_store = snapshot.clone();
+                        let stored = this.music_transfer.update(cx, |transfer, cx| {
+                            let result = transfer.upsert_snapshot(snapshot_for_store);
+                            cx.notify();
+                            result
+                        });
+                        match stored {
+                            Ok(_) => {
+                                let snapshot_id = this
+                                    .music_transfer
+                                    .read(cx)
+                                    .state()
+                                    .playlists
+                                    .iter()
+                                    .find(|playlist| {
+                                        playlist.account_id == Some(account_id)
+                                            && playlist.source == snapshot.source
+                                    })
+                                    .map(|playlist| playlist.id.clone());
+                                if let Some(snapshot_id) = snapshot_id {
+                                    this.local_transfer_preview = Some(LocalTransferPreview {
+                                        source: LocalTransferSource::QqSnapshot {
+                                            snapshot_id,
+                                            account_id,
+                                            imported_at,
+                                            source_playlist_id,
+                                        },
+                                        source_title: source_title.clone(),
+                                        tracks,
+                                        target_playlist_id: None,
+                                        new_title: source_title,
+                                        duplicates: 0,
+                                    });
+                                    cx.notify();
+                                } else {
+                                    this.notify_error("导入快照保存后无法读取", cx);
+                                }
+                            }
+                            Err(error) => {
+                                this.notify_error(format!("保存导入快照失败：{}", error.1), cx)
+                            }
+                        }
+                    }
+                    Err(error) => this.notify_error(format!("导入歌单失败：{error}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn copy_local_playlist_preview(&mut self, source_id: &str, cx: &mut Context<Self>) {
+        let Some(source) = self
+            .local_playlists
+            .read(cx)
+            .state
+            .playlist(source_id)
+            .cloned()
+        else {
+            self.notify_error("来源本地歌单不存在，可能已被删除", cx);
+            return;
+        };
+        self.local_transfer_preview = Some(LocalTransferPreview {
+            source: LocalTransferSource::LocalCopy {
+                source_id: source.id.clone(),
+                revision: source.revision,
+            },
+            source_title: source.title.clone(),
+            tracks: source.tracks.clone(),
+            target_playlist_id: None,
+            new_title: format!("{} 副本", source.title),
+            duplicates: 0,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn select_local_transfer_target(
+        &mut self,
+        target: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let duplicates = {
+            let Some(preview) = self.local_transfer_preview.as_mut() else {
+                return;
+            };
+            let duplicate_count = target.as_ref().map_or(0, |target_id| {
+                let store = self.local_playlists.read(cx);
+                let Some(playlist) = store.local_playlist(target_id) else {
+                    return 0;
+                };
+                let existing = playlist
+                    .tracks
+                    .iter()
+                    .map(|track| track.track_key())
+                    .collect::<HashSet<_>>();
+                preview
+                    .tracks
+                    .iter()
+                    .filter(|track| existing.contains(&track.track_key()))
+                    .count()
+            });
+            preview.target_playlist_id = target;
+            preview.duplicates = duplicate_count;
+            duplicate_count
+        };
+        let _ = duplicates;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_local_transfer(&mut self, cx: &mut Context<Self>) {
+        self.local_transfer_preview = None;
+        cx.notify();
+    }
+
+    pub(super) fn confirm_local_transfer(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = self.local_transfer_preview.clone() else {
+            return;
+        };
+        let now = unix_timestamp_secs();
+        match &preview.source {
+            LocalTransferSource::QqSnapshot {
+                snapshot_id,
+                account_id,
+                imported_at,
+                source_playlist_id,
+            } => {
+                if self.account.read(cx).id() != Some(*account_id) {
+                    self.notify_error("QQ 音乐账号已切换，请重新导入并预览", cx);
+                    return;
+                }
+                let snapshot = {
+                    let transfer = self.music_transfer.read(cx);
+                    transfer.state().playlist(snapshot_id).cloned()
+                };
+                let Some(snapshot) = snapshot else {
+                    self.notify_error("来源迁移快照不存在，请重新导入", cx);
+                    return;
+                };
+                if snapshot.account_id != Some(*account_id)
+                    || snapshot.imported_at != *imported_at
+                    || snapshot.source.playlist_id != *source_playlist_id
+                {
+                    self.local_transfer_preview = None;
+                    self.notify_error("来源快照已更新，请重新导入并确认", cx);
+                    cx.notify();
+                    return;
+                }
+                if let Some(target_id) = &preview.target_playlist_id {
+                    let current_duplicates = {
+                        let store = self.local_playlists.read(cx);
+                        let Some(playlist) = store.local_playlist(target_id) else {
+                            self.local_transfer_preview = None;
+                            self.notify_error("目标本地歌单不存在，请重新选择", cx);
+                            cx.notify();
+                            return;
+                        };
+                        let existing = playlist
+                            .tracks
+                            .iter()
+                            .map(|track| track.track_key())
+                            .collect::<HashSet<_>>();
+                        preview
+                            .tracks
+                            .iter()
+                            .filter(|track| existing.contains(&track.track_key()))
+                            .count()
+                    };
+                    if current_duplicates != preview.duplicates {
+                        if let Some(current) = self.local_transfer_preview.as_mut() {
+                            current.duplicates = current_duplicates;
+                        }
+                        self.notify_error(
+                            format!(
+                                "目标歌单已变化，当前重复 {current_duplicates} 首，请重新确认导入"
+                            ),
+                            cx,
+                        );
+                        cx.notify();
+                        return;
+                    }
+                }
+                let operation_id = format!(
+                    "local-transfer:qq:{account_id}:{source_playlist_id}:{imported_at}:{}",
+                    preview.target_playlist_id.as_deref().unwrap_or("new")
+                );
+                let result = self.local_playlists.update(cx, |store, cx| {
+                    let result = store.import_transfer_snapshot(
+                        &snapshot,
+                        preview.target_playlist_id.as_deref(),
+                        Some(&preview.new_title),
+                        now,
+                        Some(&operation_id),
+                    );
+                    if result.is_ok() {
+                        cx.notify();
+                    }
+                    result
+                });
+                match result {
+                    Ok(_) => {
+                        self.local_transfer_preview = None;
+                        self.refresh_local_playlists(cx);
+                    }
+                    Err(error) => {
+                        self.notify_error(format!("导入本地歌单失败：{error:#}"), cx);
+                    }
+                }
+            }
+            LocalTransferSource::LocalCopy {
+                source_id,
+                revision,
+            } => {
+                let Some(source) = self
+                    .local_playlists
+                    .read(cx)
+                    .state
+                    .playlist(source_id)
+                    .cloned()
+                else {
+                    self.local_transfer_preview = None;
+                    self.notify_error("来源本地歌单不存在，可能已被删除", cx);
+                    cx.notify();
+                    return;
+                };
+                if source.revision != *revision {
+                    self.local_transfer_preview = None;
+                    self.notify_error("来源本地歌单已变化，请重新生成复制预览", cx);
+                    cx.notify();
+                    return;
+                }
+                if let Some(target_id) = &preview.target_playlist_id {
+                    let current_duplicates = {
+                        let store = self.local_playlists.read(cx);
+                        let Some(playlist) = store.local_playlist(target_id) else {
+                            self.local_transfer_preview = None;
+                            self.notify_error("目标本地歌单不存在，请重新选择", cx);
+                            cx.notify();
+                            return;
+                        };
+                        let existing = playlist
+                            .tracks
+                            .iter()
+                            .map(|track| track.track_key())
+                            .collect::<HashSet<_>>();
+                        preview
+                            .tracks
+                            .iter()
+                            .filter(|track| existing.contains(&track.track_key()))
+                            .count()
+                    };
+                    if current_duplicates != preview.duplicates {
+                        if let Some(current) = self.local_transfer_preview.as_mut() {
+                            current.duplicates = current_duplicates;
+                        }
+                        self.notify_error(
+                            format!(
+                                "目标歌单已变化，当前重复 {current_duplicates} 首，请重新确认复制"
+                            ),
+                            cx,
+                        );
+                        cx.notify();
+                        return;
+                    }
+                }
+                let operation_id = format!(
+                    "local-copy:{source_id}:{revision}:{}",
+                    preview.target_playlist_id.as_deref().unwrap_or("new")
+                );
+                let result = self.local_playlists.update(cx, |store, cx| {
+                    let result = store.copy_playlist(
+                        source_id,
+                        preview.target_playlist_id.as_deref(),
+                        Some(&preview.new_title),
+                        now,
+                        Some(&operation_id),
+                    );
+                    if result.is_ok() {
+                        cx.notify();
+                    }
+                    result
+                });
+                match result {
+                    Ok(_) => {
+                        self.local_transfer_preview = None;
+                        self.refresh_local_playlists(cx);
+                    }
+                    Err(error) => {
+                        self.notify_error(format!("复制本地歌单失败：{error:#}"), cx);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn render_local_transfer_panel(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let preview = self.local_transfer_preview.as_ref()?;
+        let theme = cx.theme();
+        let local_playlists = self
+            .local_playlists
+            .read(cx)
+            .state
+            .playlists
+            .iter()
+            .map(|playlist| (playlist.id.clone(), playlist.title.clone()))
+            .collect::<Vec<_>>();
+        let options = local_playlists
+            .into_iter()
+            .map(|(id, title)| {
+                let target_id = id.clone();
+                let selected = preview.target_playlist_id.as_deref() == Some(id.as_str());
+                Button::new(format!("transfer-target-{id}"))
+                    .outline()
+                    .h(px(32.))
+                    .selected(selected)
+                    .label(title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_local_transfer_target(Some(target_id.clone()), cx);
+                    }))
+            })
+            .collect::<Vec<_>>();
+        let source_label = match &preview.source {
+            LocalTransferSource::QqSnapshot { imported_at, .. } => {
+                format!("QQ 音乐快照（修订 {}）", imported_at)
+            }
+            LocalTransferSource::LocalCopy { revision, .. } => {
+                format!("本地歌单（修订 {}）", revision)
+            }
+        };
+        let new_selected = preview.target_playlist_id.is_none();
+        Some(
+            v_flex()
+                .mx(page_horizontal_padding(false))
+                .mb_3()
+                .gap_2()
+                .p_3()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.muted.opacity(0.35))
+                .child(
+                    div()
+                        .font_medium()
+                        .child(format!("导入到本地：{}", preview.source_title)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!(
+                            "来源：{source_label}；共 {} 首；目标重复 {} 首（确认前会按当前目标重新校验）",
+                            preview.tracks.len(),
+                            preview.duplicates
+                        )),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("只复制曲目引用与目录信息到 local-playlists.json，不下载音频。"),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            Button::new("transfer-target-new")
+                                .outline()
+                                .h(px(32.))
+                                .selected(new_selected)
+                                .label(format!("新建：{}", preview.new_title))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.select_local_transfer_target(None, cx);
+                                })),
+                        )
+                        .children(options),
+                )
+                .child(
+                    h_flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("cancel-local-transfer")
+                                .ghost()
+                                .label("取消")
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_local_transfer(cx))),
+                        )
+                        .child(
+                            Button::new("confirm-local-transfer")
+                                .primary()
+                                .label("确认导入")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm_local_transfer(cx)
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn create_local_playlist(
+        &mut self,
+        title: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let title = title.unwrap_or_else(|| {
+            let count = self.local_playlists.read(cx).state.playlists.len() + 1;
+            format!("本地歌单 {count}")
+        });
+        let now = unix_timestamp_secs();
+        let result = self.local_playlists.update(cx, |store, cx| {
+            let result = store.create_playlist(&title, now, None);
+            if result.is_ok() {
+                cx.notify();
+            }
+            result
+        });
+        match result {
+            Ok(operation) => {
+                self.refresh_local_playlists(cx);
+                Some(operation.playlist_id)
+            }
+            Err(error) => {
+                self.notify_error(format!("创建本地歌单失败：{error:#}"), cx);
+                cx.notify();
+                None
+            }
+        }
+    }
+
+    pub(super) fn rename_local_playlist(
+        &mut self,
+        id: &str,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = unix_timestamp_secs();
+        let result = self.local_playlists.update(cx, |store, cx| {
+            let result = store.rename_playlist(id, title, now);
+            if result.is_ok() {
+                cx.notify();
+            }
+            result
+        });
+        match result {
+            Ok(()) => {
+                self.refresh_local_playlists(cx);
+                true
+            }
+            Err(error) => {
+                self.notify_error(format!("重命名本地歌单失败：{error:#}"), cx);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub(super) fn delete_local_playlist(&mut self, id: &str, cx: &mut Context<Self>) {
+        let result = self.local_playlists.update(cx, |store, cx| {
+            let result = store.delete_playlist(id);
+            if result.is_ok() {
+                cx.notify();
+            }
+            result
+        });
+        match result {
+            Ok(_) => {
+                let key = local_playlist_key(id);
+                self.preferences.update(cx, |preferences, cx| {
+                    let layout = &mut preferences.settings.sidebar_playlist_layouts.local;
+                    layout.ordered_ids.retain(|candidate| candidate != &key);
+                    layout.hidden_ids.retain(|candidate| candidate != &key);
+                    preferences.save();
+                    cx.notify();
+                });
+                if self
+                    .playlist
+                    .selected
+                    .as_ref()
+                    .is_some_and(|playlist| matches!(&playlist.id, UserPlaylistId::Local { id: current } if current == id))
+                {
+                    self.main_content = MainContent::Home;
+                    self.playlist.selected = None;
+                    self.playlist.resource = None;
+                    self.playlist.selected_index = None;
+                    self.track_table.update(cx, |table, cx| {
+                        table.delegate_mut().clear();
+                        table.refresh(cx);
+                        cx.notify();
+                    });
+                }
+                self.refresh_local_playlists(cx);
+                self.sync_sidebar_layouts(cx);
+                cx.notify();
+            }
+            Err(error) => {
+                self.notify_error(format!("删除本地歌单失败：{error:#}"), cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn reload_local_playlist_page(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(local) = self.local_playlists.read(cx).state.playlist(id).cloned() else {
+            return;
+        };
+        let playlist = local.as_user_playlist();
+        let resource = self.page_resource_cache.playlist(
+            0,
+            playlist.clone(),
+            false,
+            navigation::PlaylistCachePolicy::AllowStale,
+        );
+        {
+            let tracks = local
+                .tracks
+                .iter()
+                .map(|track| Arc::new(track.to_track()))
+                .collect::<Vec<_>>();
+            let mut state = navigation::lock_resource(&resource);
+            state.apply_page(
+                playlist.clone(),
+                tracks,
+                false,
+                local.tracks.len() as u64,
+                0,
+            );
+        }
+        self.playlist.selected = Some(playlist.clone());
+        self.playlist.resource = Some(resource.clone());
+        self.playlist.pending_scroll_position = None;
+        let (tracks, has_more) = {
+            let state = navigation::lock_resource(&resource);
+            (state.tracks.clone(), state.has_more)
+        };
+        self.track_table.update(cx, |table, cx| {
+            table.delegate_mut().set_tracks(tracks, has_more, false);
+            table.refresh(cx);
+            cx.notify();
+        });
+        self.sync_table_playback_state(cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_local_playlist(
+        &mut self,
+        id: String,
+        window: Option<&mut Window>,
+        record_navigation: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(local) = self.local_playlists.read(cx).state.playlist(&id).cloned() else {
+            self.notify_error("本地歌单不存在，可能已被删除", cx);
+            cx.notify();
+            return;
+        };
+        let playlist = local.as_user_playlist();
+        let resource = self.page_resource_cache.playlist(
+            0,
+            playlist.clone(),
+            false,
+            navigation::PlaylistCachePolicy::AllowStale,
+        );
+        {
+            let tracks = local
+                .tracks
+                .iter()
+                .map(|track| Arc::new(track.to_track()))
+                .collect::<Vec<_>>();
+            let mut state = navigation::lock_resource(&resource);
+            state.apply_page(
+                playlist.clone(),
+                tracks,
+                false,
+                local.tracks.len() as u64,
+                0,
+            );
+        }
+        if record_navigation {
+            let target = navigation::NavigationPage::Playlist {
+                playlist: playlist.clone(),
+                selected_index: None,
+                scroll_position: navigation::PlaylistScrollPosition::top(),
+                resource: Some(resource.clone()),
+            };
+            if let Some(window) = window {
+                let current = self.current_navigation_page(cx);
+                self.record_navigation(current, &target, window, cx);
+            }
+        }
+        self.playlist_list.update(cx, |list, cx| {
+            list.delegate_mut()
+                .set_selected_target(SidebarPlaylistTarget::Local(id.clone()));
+            cx.notify();
+        });
+        self.open_playlist(
+            playlist,
+            None,
+            false,
+            navigation::PlaylistCachePolicy::AllowStale,
+            navigation::PlaylistScrollPosition::top(),
+            Some(resource),
+            cx,
+        );
+    }
+
+    pub(super) fn select_sidebar_playlist(
+        &mut self,
+        target: SidebarPlaylistTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            SidebarPlaylistTarget::Cloud(id) => {
+                if let Some(index) = self.playlist_list.read(cx).delegate().playlist_index(&id) {
+                    self.select_playlist(index, window, cx);
+                }
+            }
+            SidebarPlaylistTarget::Local(id) => {
+                self.open_local_playlist(id, Some(window), true, cx);
+            }
+        }
     }
 }
 
@@ -522,7 +1606,8 @@ impl Render for BrowserView {
                 .cached(StyleRefinement::default().flex_1().w_full().min_h_0())
                 .into_any_element(),
         };
-        div()
+        let mut root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -533,7 +1618,112 @@ impl Render for BrowserView {
                     this.content_width = width;
                     cx.notify();
                 }
-            }))
+            }));
+        if let Some(track) = self.pending_local_add_track.clone() {
+            let theme = cx.theme().clone();
+            let local_playlists = self
+                .local_playlists
+                .read(cx)
+                .state
+                .playlists
+                .iter()
+                .map(|playlist| (playlist.id.clone(), playlist.title.clone()))
+                .collect::<Vec<_>>();
+            let targets = local_playlists
+                .iter()
+                .map(|(id, title)| {
+                    let target_id = id.clone();
+                    let track_for_target = track.clone();
+                    Button::new(format!("add-local-target-{id}"))
+                        .ghost()
+                        .w_full()
+                        .justify_start()
+                        .child(title.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.append_track_to_local(&target_id, &track_for_target, cx) {
+                                this.pending_local_add_track = None;
+                                cx.notify();
+                            }
+                        }))
+                })
+                .collect::<Vec<_>>();
+            let track_for_new = track.clone();
+            let popup = div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.background.opacity(0.55))
+                .occlude()
+                .child(
+                    v_flex()
+                        .w(px(380.))
+                        .max_h(px(520.))
+                        .gap_3()
+                        .p_5()
+                        .rounded(px(16.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .shadow_lg()
+                        .child(div().font_semibold().child("添加到本地歌单"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{} — {}", track.title, track.artists)),
+                        )
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .max_h(px(280.))
+                                .overflow_y_scrollbar()
+                                .when(targets.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .child("还没有本地歌单，可新建一个。"),
+                                    )
+                                })
+                                .children(targets),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(
+                                    Button::new("close-local-add")
+                                        .label("取消")
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_local_add_track = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("add-local-new")
+                                        .label("新建并添加")
+                                        .primary()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(id) = this.create_local_playlist(None, cx)
+                                                && this.append_track_to_local(
+                                                    &id,
+                                                    &track_for_new,
+                                                    cx,
+                                                )
+                                            {
+                                                this.pending_local_add_track = None;
+                                                cx.notify();
+                                            }
+                                        })),
+                                ),
+                        ),
+                );
+            root = root.child(popup);
+        }
+        root
     }
 }
 
@@ -611,7 +1801,18 @@ mod tests {
             )
         });
         let settings = cx.new(|cx| SettingsPage::new(preferences.clone(), window, cx));
-        cx.new(|cx| BrowserView::new(window, account, preferences, playback, settings, cx))
+        let music_transfer = cx.new(|_| crate::app::music_transfer::MusicTransfer::load());
+        cx.new(|cx| {
+            BrowserView::new(
+                window,
+                account,
+                preferences,
+                playback,
+                settings,
+                music_transfer,
+                cx,
+            )
+        })
     }
 
     #[gpui::test]

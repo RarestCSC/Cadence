@@ -1725,6 +1725,9 @@ mod tests {
 
     fn track(mid: &str, media_mid: &str, title: &str) -> Track {
         Track {
+            source_platform: String::new(),
+            source_label: String::new(),
+            alternatives: Vec::new(),
             song_id: None,
             song_type: 0,
             mid: mid.to_owned(),

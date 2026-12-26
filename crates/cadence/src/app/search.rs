@@ -3,7 +3,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context as _;
 use cadence_api::{Track, UserPlaylistId};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -22,6 +21,7 @@ use super::navigation::{
     SearchCategory, SearchMoreResults, SearchVisibleCounts, SharedSearchResource, lock_resource,
 };
 use super::queue::{PlaybackQueue, insert_external_track_after_current};
+use super::search_provider::{SearchOffsets, run_search_round, run_songs_round};
 use super::{SEARCH_PAGE_SIZE, page_horizontal_padding};
 use crate::icons::media_icon_hsla;
 use crate::library::SearchCard;
@@ -128,7 +128,9 @@ impl SearchPageState {
                     }),
                     state.loading,
                     state.loading_more[active_category.index()],
-                    state.error.clone(),
+                    state.category_errors[active_category.index()]
+                        .clone()
+                        .or_else(|| state.error.clone()),
                 )
             },
         )
@@ -142,31 +144,55 @@ impl BrowserView {
         query: String,
         cx: &mut Context<Self>,
     ) {
-        let credential = self.account.read(cx).credential.clone();
+        let context = self.current_search_context(cx);
+        let credential = {
+            let account = self.account.read(cx);
+            context
+                .authenticated
+                .then(|| account.credential.clone())
+                .flatten()
+        };
         let Some(client) = self.protocol_client.clone() else {
-            lock_resource(&resource).error = Some("QQ 音乐客户端不可用".to_owned());
+            let mut state = lock_resource(&resource);
+            state.loading = false;
+            state.error = Some("QQ 音乐客户端不可用".to_owned());
             cx.notify();
             return;
         };
         {
             let mut state = lock_resource(&resource);
-            if state.results.is_some() || state.loading {
+            if state.loading
+                || (state.results.is_some() && state.context.as_ref() == Some(&context))
+            {
                 cx.notify();
                 return;
             }
+            state.context = Some(context.clone());
+            state.results = None;
             state.loading = true;
             state.error = None;
+            state.source_status.clear();
+            state.category_errors = [None, None, None, None];
+            state.qq_offsets = SearchOffsets::default();
+            state.itunes_offset = 0;
         }
         cx.notify();
 
+        let task_context = context.clone();
         let task = RUNTIME.spawn(async move {
             tokio::time::timeout(
-                Duration::from_secs(30),
-                client.search(credential.as_ref(), &query, SEARCH_PAGE_SIZE as u64),
+                Duration::from_secs(12),
+                run_search_round(
+                    &client,
+                    credential,
+                    &task_context,
+                    &query,
+                    &SearchOffsets::default(),
+                    SEARCH_PAGE_SIZE,
+                ),
             )
             .await
-            .context("QQ 音乐搜索等待超过 30 秒")
-            .and_then(|result| result)
+            .map_err(|_| "搜索请求等待超过 12 秒".to_owned())
         });
 
         cx.spawn(async move |this, cx| {
@@ -174,14 +200,25 @@ impl BrowserView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
-                // 离开页面后仍保存结果，返回历史页面时可直接复用；仅当前资源需要刷新界面。
-                lock_resource(&resource).apply_results(result);
-                if this
+                let account = this.account.read(cx);
+                if !context.is_current(account.id(), account.generation()) {
+                    return;
+                }
+                let mut state = lock_resource(&resource);
+                state.loading = false;
+                match result {
+                    Ok(round) => state.apply_search_round(context.clone(), round),
+                    Err(error) => {
+                        state.error = Some(format!("搜索失败：{error}"));
+                    }
+                }
+                let active = this
                     .search
                     .resource
                     .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &resource))
-                {
+                    .is_some_and(|current| Arc::ptr_eq(current, &resource));
+                // 离开页面后仍保存结果，返回历史页面时可直接复用；仅当前资源需要刷新界面。
+                if active {
                     this.search.pending_results_sync = true;
                     cx.notify();
                 }
@@ -196,13 +233,31 @@ impl BrowserView {
         };
         let category = self.search.category;
         let target_count = self.search.visible_counts.get(category) + SEARCH_PAGE_SIZE;
-        let credential = self.account.read(cx).credential.clone();
+        let fallback_context = self.current_search_context(cx);
+        let context = lock_resource(&resource)
+            .context
+            .clone()
+            .unwrap_or_else(|| fallback_context.clone());
+        let (credential, is_current) = {
+            let account = self.account.read(cx);
+            (
+                context
+                    .authenticated
+                    .then(|| account.credential.clone())
+                    .flatten(),
+                context.is_current(account.id(), account.generation()),
+            )
+        };
+        if !is_current {
+            self.refresh_search_context(cx);
+            return;
+        }
         let Some(client) = self.protocol_client.clone() else {
             lock_resource(&resource).error = Some("QQ 音乐客户端不可用".to_owned());
             cx.notify();
             return;
         };
-        let offset = {
+        let (offsets, itunes_offset) = {
             let mut state = lock_resource(&resource);
             if state.loading || state.loading_more[category.index()] {
                 return;
@@ -210,27 +265,13 @@ impl BrowserView {
             let Some(results) = state.results.as_ref() else {
                 return;
             };
-            let (len, offset, has_more) = match category {
-                SearchCategory::Songs => (
-                    results.songs.items.len(),
-                    results.songs.next_offset,
-                    results.songs.has_more,
-                ),
-                SearchCategory::Artists => (
-                    results.artists.items.len(),
-                    results.artists.next_offset,
-                    results.artists.has_more,
-                ),
-                SearchCategory::Albums => (
-                    results.albums.items.len(),
-                    results.albums.next_offset,
-                    results.albums.has_more,
-                ),
-                SearchCategory::Playlists => (
-                    results.playlists.items.len(),
-                    results.playlists.next_offset,
-                    results.playlists.has_more,
-                ),
+            let (len, has_more) = match category {
+                SearchCategory::Songs => (results.songs.items.len(), results.songs.has_more),
+                SearchCategory::Artists => (results.artists.items.len(), results.artists.has_more),
+                SearchCategory::Albums => (results.albums.items.len(), results.albums.has_more),
+                SearchCategory::Playlists => {
+                    (results.playlists.items.len(), results.playlists.has_more)
+                }
             };
             // 可见数量属于页面历史，已加载数量属于共享资源；返回旧页面时不重复拉取已有数据。
             if len >= target_count || !has_more {
@@ -239,31 +280,79 @@ impl BrowserView {
                 return;
             }
             state.loading_more[category.index()] = true;
-            state.error = None;
-            offset
+            (state.qq_offsets.clone(), state.itunes_offset)
         };
         *self.search.visible_counts.get_mut(category) = target_count;
         let query = self.search.query.clone();
         cx.notify();
 
+        if category == SearchCategory::Songs {
+            let task_context = context.clone();
+            let task = RUNTIME.spawn(async move {
+                run_songs_round(
+                    &client,
+                    credential.as_ref(),
+                    &task_context,
+                    &query,
+                    offsets.songs,
+                    itunes_offset,
+                    SEARCH_PAGE_SIZE,
+                )
+                .await
+            });
+            cx.spawn(async move |this, cx| {
+                let Ok(round) = task.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    let account = this.account.read(cx);
+                    if !context.is_current(account.id(), account.generation()) {
+                        return;
+                    }
+                    lock_resource(&resource).replace_songs_round(round, true);
+                    if this
+                        .search
+                        .resource
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &resource))
+                    {
+                        if this.search.category == category {
+                            this.search.pending_results_sync = true;
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let provider_context = context.clone();
         let task = RUNTIME.spawn(async move {
+            let credential = if provider_context.authenticated {
+                credential.as_ref()
+            } else {
+                None
+            };
             match category {
-                SearchCategory::Songs => client
-                    .search_songs(credential.as_ref(), &query, offset, SEARCH_PAGE_SIZE as u64)
-                    .await
-                    .map(SearchMoreResults::Songs),
                 SearchCategory::Artists => client
-                    .search_artists(credential.as_ref(), &query, offset, SEARCH_PAGE_SIZE as u64)
+                    .search_artists(credential, &query, offsets.artists, SEARCH_PAGE_SIZE as u64)
                     .await
                     .map(SearchMoreResults::Artists),
                 SearchCategory::Albums => client
-                    .search_albums(credential.as_ref(), &query, offset, SEARCH_PAGE_SIZE as u64)
+                    .search_albums(credential, &query, offsets.albums, SEARCH_PAGE_SIZE as u64)
                     .await
                     .map(SearchMoreResults::Albums),
                 SearchCategory::Playlists => client
-                    .search_playlists(credential.as_ref(), &query, offset, SEARCH_PAGE_SIZE as u64)
+                    .search_playlists(
+                        credential,
+                        &query,
+                        offsets.playlists,
+                        SEARCH_PAGE_SIZE as u64,
+                    )
                     .await
                     .map(SearchMoreResults::Playlists),
+                SearchCategory::Songs => unreachable!(),
             }
         });
 
@@ -272,8 +361,32 @@ impl BrowserView {
                 return;
             };
             let _ = this.update(cx, |this, cx| {
+                let account = this.account.read(cx);
+                if !context.is_current(account.id(), account.generation()) {
+                    return;
+                }
                 let results_changed = result.is_ok();
-                lock_resource(&resource).apply_more_results(category, result);
+                let mut state = lock_resource(&resource);
+                match &result {
+                    Ok(SearchMoreResults::Artists(page)) => {
+                        state.qq_offsets.artists = page.next_offset
+                    }
+                    Ok(SearchMoreResults::Albums(page)) => {
+                        state.qq_offsets.albums = page.next_offset
+                    }
+                    Ok(SearchMoreResults::Playlists(page)) => {
+                        state.qq_offsets.playlists = page.next_offset
+                    }
+                    _ => {}
+                }
+                if let Err(error) = &result {
+                    state.set_source_status(super::search_provider::SearchSourceStatus {
+                        provider: super::search_provider::SearchProvider::Qq,
+                        ok: false,
+                        message: format!("加载更多失败：{error:#}"),
+                    });
+                }
+                state.apply_more_results(category, result);
                 if this
                     .search
                     .resource
@@ -467,16 +580,10 @@ impl BrowserView {
                 }
             }
         }
-        let song_list_active = active_category == SearchCategory::Songs
-            && !search_loading
-            && has_results
-            && !is_empty
-            && search_error.is_none();
-        let card_results_active = active_category != SearchCategory::Songs
-            && !search_loading
-            && has_results
-            && !is_empty
-            && search_error.is_none();
+        let song_list_active =
+            active_category == SearchCategory::Songs && !search_loading && has_results && !is_empty;
+        let card_results_active =
+            active_category != SearchCategory::Songs && !search_loading && has_results && !is_empty;
         let virtual_list_active = song_list_active || card_results_active;
 
         if virtual_list_active && self.search.pending_scroll {
@@ -585,6 +692,50 @@ impl BrowserView {
                 .into_any_element()
         };
 
+        let (context_label, source_status) = self
+            .search
+            .resource
+            .as_ref()
+            .map(|resource| {
+                let state = lock_resource(resource);
+                (
+                    state
+                        .context
+                        .as_ref()
+                        .map(|context| context.display_label()),
+                    state.source_status.clone(),
+                )
+            })
+            .unwrap_or((None, Vec::new()));
+        let source_notes = v_flex()
+            .gap_1()
+            .when_some(context_label, |this, label| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("当前搜索：{label}")),
+                )
+            })
+            .children(source_status.into_iter().map(|status| {
+                div()
+                    .text_xs()
+                    .text_color(if status.ok {
+                        theme.muted_foreground
+                    } else {
+                        theme.danger
+                    })
+                    .child(format!(
+                        "{}：{}",
+                        if status.ok {
+                            "来源正常"
+                        } else {
+                            "来源异常"
+                        },
+                        status.message
+                    ))
+            }));
+
         v_flex()
             .flex_1()
             .min_h_0()
@@ -597,7 +748,8 @@ impl BrowserView {
                     .pt_2()
                     .pb_3()
                     .flex_shrink_0()
-                    .child(h_flex().gap_1().children(tabs)),
+                    .child(h_flex().gap_1().children(tabs))
+                    .child(source_notes),
             )
             .child(body)
             .into_any_element()

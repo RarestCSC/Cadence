@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
@@ -12,14 +13,34 @@ use tokio::io::AsyncReadExt as _;
 const MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SOURCES: usize = 8;
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct SourceMetadata {
+    pub(crate) author: String,
+    pub(crate) version: String,
+    pub(crate) description: String,
+    pub(crate) platforms: Vec<DeclaredPlatform>,
+    pub(crate) cadence_supported: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(crate) struct DeclaredPlatform {
+    pub(crate) id: String,
+    pub(crate) actions: Vec<String>,
+    pub(crate) qualitys: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct SourceScript {
+    #[serde(default)]
+    pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) enabled: bool,
     pub(crate) code: Arc<str>,
+    #[serde(default)]
+    pub(crate) metadata: Option<SourceMetadata>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct Platform {
     #[serde(default)]
     pub(super) actions: Vec<String>,
@@ -100,26 +121,35 @@ impl SourceScript {
         ensure!(bytes.len() <= MAX_SCRIPT_BYTES, "脚本超过 2 MiB");
         let code = String::from_utf8(bytes).context("脚本必须使用 UTF-8 编码")?;
         tokio::task::spawn_blocking(move || {
-            inspect(&code)?;
-            let name = code
-                .lines()
-                .take(32)
-                .find_map(|line| {
-                    line.trim()
-                        .strip_prefix('*')?
-                        .trim_start()
-                        .strip_prefix("@name ")
-                        .map(str::trim)
-                })
+            let platforms = inspect(&code)?;
+            let header = source_header(&code);
+            let name = header
+                .get("name")
                 .filter(|name| !name.is_empty())
-                .unwrap_or(&name)
+                .cloned()
+                .unwrap_or(name)
                 .chars()
                 .take(100)
                 .collect();
+            let id = stable_source_id(&code);
+            let cadence_supported = platforms.get("tx").is_some_and(|platform| {
+                platform.actions.iter().any(|action| action == "musicUrl")
+                    && !platform.qualitys.is_empty()
+            });
+            let declared = metadata_platforms(platforms);
+            let metadata = SourceMetadata {
+                author: header.get("author").cloned().unwrap_or_default(),
+                version: header.get("version").cloned().unwrap_or_default(),
+                description: header.get("description").cloned().unwrap_or_default(),
+                platforms: declared,
+                cadence_supported,
+            };
             Ok(Self {
+                id,
                 name,
                 enabled: false,
                 code: code.into(),
+                metadata: Some(metadata),
             })
         })
         .await
@@ -135,9 +165,114 @@ impl SourceScript {
         scripts.push(self);
         Ok(())
     }
+
+    pub(crate) fn ensure_identity(&mut self) {
+        if self.id.trim().is_empty() {
+            self.id = stable_source_id(&self.code);
+        }
+    }
+
+    pub(crate) fn stable_id_for(code: &str) -> String {
+        stable_source_id(code)
+    }
+
+    pub(crate) fn stable_key(&self) -> String {
+        if self.id.trim().is_empty() {
+            stable_source_id(&self.code)
+        } else {
+            self.id.clone()
+        }
+    }
+
+    /// 旧设置缺少声明摘要时在后台检查脚本头部与 inited 声明，不启用脚本也不访问网络。
+    pub(crate) fn inspect_metadata(code: &str) -> Result<SourceMetadata> {
+        let platforms = inspect(code)?;
+        let header = source_header(code);
+        let cadence_supported = platforms.get("tx").is_some_and(|platform| {
+            platform.actions.iter().any(|action| action == "musicUrl")
+                && !platform.qualitys.is_empty()
+        });
+        let declared = metadata_platforms(platforms);
+        Ok(SourceMetadata {
+            author: header.get("author").cloned().unwrap_or_default(),
+            version: header.get("version").cloned().unwrap_or_default(),
+            description: header.get("description").cloned().unwrap_or_default(),
+            platforms: declared,
+            cadence_supported,
+        })
+    }
 }
 
-fn inspect(code: &str) -> Result<()> {
+fn stable_source_id(code: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in code.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("source-{hash:016x}")
+}
+
+fn metadata_platforms(platforms: HashMap<String, Platform>) -> Vec<DeclaredPlatform> {
+    let mut declared = platforms
+        .into_iter()
+        .map(|(id, platform)| DeclaredPlatform {
+            id: clean_tag(&id).chars().take(24).collect(),
+            actions: platform
+                .actions
+                .into_iter()
+                .take(16)
+                .map(|action| clean_tag(&action).chars().take(64).collect())
+                .collect(),
+            qualitys: platform
+                .qualitys
+                .into_iter()
+                .take(16)
+                .map(|quality| clean_tag(&quality).chars().take(32).collect())
+                .collect(),
+        })
+        .collect::<Vec<_>>();
+    declared.sort_by(|a, b| platform_order(&a.id).cmp(&platform_order(&b.id)));
+    declared
+}
+
+fn platform_order(id: &str) -> usize {
+    ["kw", "kg", "tx", "wy", "mg"]
+        .iter()
+        .position(|candidate| *candidate == id)
+        .unwrap_or(5)
+}
+
+fn clean_tag(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(200)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn source_header(code: &str) -> HashMap<String, String> {
+    let mut header = HashMap::new();
+    for line in code.lines().take(32) {
+        let Some(rest) = line.trim().strip_prefix('*') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        for key in ["name", "author", "version", "description"] {
+            let marker = format!("@{key} ");
+            if let Some(value) = rest.strip_prefix(&marker) {
+                let value = clean_tag(value);
+                if !value.is_empty() {
+                    header.entry(key.to_owned()).or_insert(value);
+                }
+            }
+        }
+    }
+    header
+}
+
+pub(crate) fn inspect(code: &str) -> Result<HashMap<String, Platform>> {
     let runtime = Runtime::new()?;
     let deadline = Instant::now() + Duration::from_secs(2);
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
@@ -159,8 +294,7 @@ fn inspect(code: &str) -> Result<()> {
             .catch(&ctx)
             .map_err(|error| anyhow::anyhow!("脚本未声明可用的 musicUrl 接口：{error}"))
     })?;
-    let platforms: std::collections::HashMap<String, Platform> =
-        serde_json::from_str(&declaration)?;
+    let platforms: HashMap<String, Platform> = serde_json::from_str(&declaration)?;
     ensure!(
         ["kw", "kg", "tx", "wy", "mg"]
             .iter()
@@ -170,7 +304,7 @@ fn inspect(code: &str) -> Result<()> {
             })),
         "脚本未声明支持 musicUrl 的平台和音质"
     );
-    Ok(())
+    Ok(platforms)
 }
 
 pub(super) struct PublicDns;

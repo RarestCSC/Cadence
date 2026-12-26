@@ -4,10 +4,10 @@ use crate::http::cached_image_source;
 use crate::icons::{MediaIcon, media_icon_hsla};
 use cadence_api::{SearchAlbum, SearchArtist, Track, UserPlaylist, UserPlaylistId};
 use gpui::{
-    AnyElement, App, Context, Image, ImageFormat, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Pixels, Stateful, StatefulInteractiveElement as _,
-    Styled as _, TextAlign, Window, div, img, linear_color_stop, linear_gradient,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Pixels, Render, Stateful,
+    StatefulInteractiveElement as _, Styled as _, TextAlign, Window, div, img, linear_color_stop,
+    linear_gradient, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, IndexPath, Sizable as _, StyledExt as _,
@@ -20,6 +20,8 @@ use gpui_component::{
     v_flex,
 };
 use tokio::sync::mpsc;
+
+use crate::settings::SidebarPlaylistLayout;
 
 #[derive(Clone, Copy, Debug)]
 pub enum TrackTableSource {
@@ -37,6 +39,8 @@ pub enum TrackTableEvent {
     Playlist(UserPlaylist),
     Play(TrackTableSource, usize),
     TogglePlay,
+    AddToLocal(Track),
+    RemoveLocalTrack(usize),
 }
 
 pub enum SearchCard {
@@ -407,33 +411,231 @@ impl ListDelegate for SearchCardGridDelegate {
     }
 }
 
-pub struct PlaylistListDelegate {
-    playlists: Vec<UserPlaylist>,
-    selected_index: Option<IndexPath>,
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum SidebarPlaylistTarget {
+    Cloud(UserPlaylistId),
+    Local(String),
 }
 
-impl PlaylistListDelegate {
-    pub fn new() -> Self {
-        Self {
-            playlists: Vec::new(),
-            selected_index: None,
+fn component_id_part(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect()
+}
+
+impl SidebarPlaylistTarget {
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
+    pub fn is_fixed(&self) -> bool {
+        matches!(
+            self,
+            Self::Cloud(UserPlaylistId::Liked | UserPlaylistId::Daily)
+        )
+    }
+
+    pub fn stable_key(&self) -> String {
+        match self {
+            Self::Cloud(id) => cloud_playlist_key(id),
+            Self::Local(id) => local_playlist_key(id),
         }
     }
 
+    pub fn component_id(&self) -> String {
+        let raw = match self {
+            Self::Cloud(id) => format!("cloud-{id:?}"),
+            Self::Local(id) => format!("local-{id}"),
+        };
+        component_id_part(&raw)
+    }
+}
+
+pub fn cloud_playlist_key(id: &UserPlaylistId) -> String {
+    format!(
+        "cloud:{}",
+        serde_json::to_string(id).unwrap_or_else(|_| "\"unknown\"".to_owned())
+    )
+}
+
+pub fn local_playlist_key(id: &str) -> String {
+    format!("local:{id}")
+}
+
+pub fn sidebar_key_is_fixed(key: &str) -> bool {
+    key == cloud_playlist_key(&UserPlaylistId::Liked)
+        || key == cloud_playlist_key(&UserPlaylistId::Daily)
+}
+
+#[derive(Clone, Debug)]
+pub enum SidebarAction {
+    ToggleManagement,
+    ToggleHidden {
+        target: SidebarPlaylistTarget,
+        account_id: Option<u64>,
+    },
+    MoveUp {
+        target: SidebarPlaylistTarget,
+        account_id: Option<u64>,
+    },
+    MoveDown {
+        target: SidebarPlaylistTarget,
+        account_id: Option<u64>,
+    },
+    Drop {
+        from: SidebarPlaylistTarget,
+        to: SidebarPlaylistTarget,
+        account_id: Option<u64>,
+    },
+    RestoreAllHidden,
+    CreateLocalPlaylist,
+}
+
+#[derive(Clone, Debug)]
+pub struct SidebarDragPayload {
+    title: String,
+    source: SidebarPlaylistTarget,
+    account_id: Option<u64>,
+}
+
+struct SidebarDragGhost {
+    title: String,
+}
+
+impl Render for SidebarDragGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_3()
+            .py_1()
+            .rounded(px(8.))
+            .bg(cx.theme().popover)
+            .border_1()
+            .border_color(cx.theme().border)
+            .shadow_sm()
+            .text_sm()
+            .child(self.title.clone())
+    }
+}
+
+#[derive(Clone)]
+enum SidebarRow {
+    Header(&'static str),
+    Playlist {
+        target: SidebarPlaylistTarget,
+        playlist: UserPlaylist,
+        hidden: bool,
+    },
+}
+
+pub struct PlaylistListDelegate {
+    cloud_playlists: Vec<UserPlaylist>,
+    local_playlists: Vec<UserPlaylist>,
+    cloud_layout: SidebarPlaylistLayout,
+    local_layout: SidebarPlaylistLayout,
+    account_id: Option<u64>,
+    management_mode: bool,
+    selected_key: Option<SidebarPlaylistTarget>,
+    action_sender: mpsc::UnboundedSender<SidebarAction>,
+}
+
+fn ordered_playlists(
+    playlists: impl IntoIterator<Item = (String, UserPlaylist)>,
+    layout: &SidebarPlaylistLayout,
+    management_mode: bool,
+) -> Vec<(String, UserPlaylist, bool)> {
+    let mut remaining = playlists.into_iter().collect::<Vec<_>>();
+    let mut ordered = Vec::with_capacity(remaining.len());
+    for key in &layout.ordered_ids {
+        if let Some(index) = remaining.iter().position(|(current, _)| current == key) {
+            let (key, playlist) = remaining.remove(index);
+            let hidden = layout.hidden_ids.contains(&key);
+            if management_mode || !hidden {
+                ordered.push((key, playlist, hidden));
+            }
+        }
+    }
+    // 新出现的歌单保留默认顺序追加在末尾；加载前不清理历史布局。
+    for (key, playlist) in remaining {
+        let hidden = layout.hidden_ids.contains(&key);
+        if management_mode || !hidden {
+            ordered.push((key, playlist, hidden));
+        }
+    }
+    ordered
+}
+
+impl PlaylistListDelegate {
+    pub fn new(action_sender: mpsc::UnboundedSender<SidebarAction>) -> Self {
+        Self {
+            cloud_playlists: Vec::new(),
+            local_playlists: Vec::new(),
+            cloud_layout: SidebarPlaylistLayout::default(),
+            local_layout: SidebarPlaylistLayout::default(),
+            account_id: None,
+            management_mode: false,
+            selected_key: None,
+            action_sender,
+        }
+    }
+
+    pub fn action_sender(&self) -> mpsc::UnboundedSender<SidebarAction> {
+        self.action_sender.clone()
+    }
+
+    pub fn set_account_id(&mut self, account_id: Option<u64>) {
+        self.account_id = account_id;
+    }
+
     pub fn set_playlists(&mut self, playlists: Vec<UserPlaylist>) {
-        self.playlists = playlists;
-        self.selected_index = None;
+        self.cloud_playlists = playlists;
+        if let Some(SidebarPlaylistTarget::Cloud(id)) = &self.selected_key
+            && !self
+                .cloud_playlists
+                .iter()
+                .any(|playlist| &playlist.id == id)
+        {
+            self.selected_key = None;
+        }
+    }
+
+    pub fn set_local_playlists(&mut self, playlists: Vec<UserPlaylist>) {
+        self.local_playlists = playlists;
+        if let Some(SidebarPlaylistTarget::Local(id)) = &self.selected_key
+            && !self.local_playlists.iter().any(
+                |playlist| matches!(&playlist.id, UserPlaylistId::Local { id: current } if current == id),
+            )
+        {
+            self.selected_key = None;
+        }
+    }
+
+    pub fn set_layouts(
+        &mut self,
+        cloud_layout: SidebarPlaylistLayout,
+        local_layout: SidebarPlaylistLayout,
+    ) {
+        self.cloud_layout = cloud_layout;
+        self.local_layout = local_layout;
+    }
+
+    pub fn set_management_mode(&mut self, enabled: bool) {
+        self.management_mode = enabled;
+    }
+
+    pub fn management_mode(&self) -> bool {
+        self.management_mode
     }
 
     pub fn update_playlist(&mut self, index: usize, playlist: UserPlaylist) {
-        if let Some(current) = self.playlists.get_mut(index) {
+        if let Some(current) = self.cloud_playlists.get_mut(index) {
             *current = playlist;
         }
     }
 
     pub fn update_liked_track_count(&mut self, liked: bool) {
         if let Some(playlist) = self
-            .playlists
+            .cloud_playlists
             .iter_mut()
             .find(|playlist| playlist.id == UserPlaylistId::Liked)
         {
@@ -446,16 +648,121 @@ impl PlaylistListDelegate {
     }
 
     pub fn set_selected(&mut self, index: usize) {
-        self.selected_index = Some(IndexPath::new(index));
+        if let Some(playlist) = self.cloud_playlists.get(index) {
+            self.selected_key = Some(SidebarPlaylistTarget::Cloud(playlist.id.clone()));
+        }
+    }
+
+    pub fn set_selected_target(&mut self, target: SidebarPlaylistTarget) {
+        self.selected_key = Some(target);
+    }
+
+    pub fn selected_target(&self) -> Option<&SidebarPlaylistTarget> {
+        self.selected_key.as_ref()
     }
 
     pub fn playlist(&self, index: usize) -> Option<&UserPlaylist> {
-        self.playlists.get(index)
+        self.cloud_playlists.get(index)
+    }
+
+    pub fn playlist_index(&self, id: &UserPlaylistId) -> Option<usize> {
+        self.cloud_playlists
+            .iter()
+            .position(|playlist| &playlist.id == id)
+    }
+
+    pub fn cloud_playlists(&self) -> &[UserPlaylist] {
+        &self.cloud_playlists
+    }
+
+    pub fn local_playlists(&self) -> &[UserPlaylist] {
+        &self.local_playlists
+    }
+
+    pub fn playlist_order_keys(&self, local: bool) -> Vec<String> {
+        if local {
+            ordered_playlists(
+                self.local_playlists.iter().cloned().map(|playlist| {
+                    let id = match &playlist.id {
+                        UserPlaylistId::Local { id } => id.clone(),
+                        _ => String::new(),
+                    };
+                    (local_playlist_key(&id), playlist)
+                }),
+                &self.local_layout,
+                true,
+            )
+            .into_iter()
+            .map(|(key, _, _)| key)
+            .collect()
+        } else {
+            ordered_playlists(
+                self.cloud_playlists
+                    .iter()
+                    .cloned()
+                    .map(|playlist| (cloud_playlist_key(&playlist.id), playlist)),
+                &self.cloud_layout,
+                true,
+            )
+            .into_iter()
+            .map(|(key, _, _)| key)
+            .collect()
+        }
+    }
+
+    fn rendered_rows(&self) -> Vec<SidebarRow> {
+        let mut rows = Vec::new();
+        for (_key, playlist, hidden) in ordered_playlists(
+            self.cloud_playlists
+                .iter()
+                .cloned()
+                .map(|playlist| (cloud_playlist_key(&playlist.id), playlist)),
+            &self.cloud_layout,
+            self.management_mode,
+        ) {
+            rows.push(SidebarRow::Playlist {
+                target: SidebarPlaylistTarget::Cloud(playlist.id.clone()),
+                playlist,
+                hidden,
+            });
+        }
+        rows.push(SidebarRow::Header("本地歌单"));
+        for (_key, playlist, hidden) in ordered_playlists(
+            self.local_playlists.iter().cloned().map(|playlist| {
+                let id = match &playlist.id {
+                    UserPlaylistId::Local { id } => id.clone(),
+                    _ => String::new(),
+                };
+                (local_playlist_key(&id), playlist)
+            }),
+            &self.local_layout,
+            self.management_mode,
+        ) {
+            let id = match &playlist.id {
+                UserPlaylistId::Local { id } => id.clone(),
+                _ => String::new(),
+            };
+            rows.push(SidebarRow::Playlist {
+                target: SidebarPlaylistTarget::Local(id),
+                playlist,
+                hidden,
+            });
+        }
+        rows
+    }
+
+    pub fn entry_target(&self, row: usize) -> Option<SidebarPlaylistTarget> {
+        match self.rendered_rows().get(row) {
+            Some(SidebarRow::Playlist { target, .. }) => Some(target.clone()),
+            _ => None,
+        }
     }
 
     pub fn clear(&mut self) {
-        self.playlists.clear();
-        self.selected_index = None;
+        self.cloud_playlists.clear();
+        if matches!(self.selected_key, Some(SidebarPlaylistTarget::Cloud(_))) {
+            self.selected_key = None;
+        }
     }
 }
 
@@ -463,7 +770,7 @@ impl ListDelegate for PlaylistListDelegate {
     type Item = ListItem;
 
     fn items_count(&self, _: usize, _: &App) -> usize {
-        self.playlists.len()
+        self.rendered_rows().len()
     }
 
     fn set_selected_index(
@@ -472,7 +779,7 @@ impl ListDelegate for PlaylistListDelegate {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) {
-        self.selected_index = index;
+        self.selected_key = index.and_then(|index| self.entry_target(index.row));
         cx.notify();
     }
 
@@ -482,58 +789,208 @@ impl ListDelegate for PlaylistListDelegate {
         window: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
-        let playlist = self.playlists.get(index.row)?.clone();
-        let selected = self.selected_index == Some(index);
-        let subtitle = playlist_subtitle(&playlist);
-        let cover = playlist_cover(&playlist, px(44.), px(9.), window.scale_factor(), cx);
-
-        Some(
-            ListItem::new(("playlist", index.row))
-                .selected(selected)
-                .h(px(64.))
-                .px_3()
-                .rounded(px(9.))
-                .child(
-                    h_flex()
-                        .w_full()
-                        .h(px(56.))
-                        .min_w_0()
-                        .gap_3()
+        let row = self.rendered_rows().get(index.row).cloned()?;
+        match row {
+            SidebarRow::Header(label) => Some(
+                ListItem::new(("sidebar-local-header", index.row))
+                    .separator()
+                    .h(px(32.))
+                    .px_4()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(label),
+                    ),
+            ),
+            SidebarRow::Playlist {
+                target,
+                playlist,
+                hidden,
+            } => {
+                let selected = self.selected_key.as_ref() == Some(&target);
+                let subtitle = playlist_subtitle(&playlist);
+                let cover = playlist_cover(&playlist, px(44.), px(9.), window.scale_factor(), cx);
+                let account_id = self.account_id;
+                let sender = self.action_sender.clone();
+                let component_id = target.component_id();
+                let fixed = target.is_fixed();
+                let title_for_drag = playlist.title.clone();
+                let drop_target = target.clone();
+                let toggle_sender = sender.clone();
+                let up_sender = sender.clone();
+                let down_sender = sender.clone();
+                let drop_sender = sender.clone();
+                let toggle_target = target.clone();
+                let up_target = target.clone();
+                let down_target = target.clone();
+                let text_color = if hidden {
+                    cx.theme().muted_foreground
+                } else {
+                    cx.theme().foreground
+                };
+                Some(
+                    ListItem::new(("playlist", index.row))
+                        .selected(selected)
+                        .h(px(58.))
                         .px_2()
                         .rounded(px(9.))
-                        .child(cover)
                         .child(
-                            v_flex()
+                            h_flex()
+                                .id(("sidebar-playlist-row", index.row))
+                                .w_full()
+                                .h(px(50.))
                                 .min_w_0()
-                                .flex_1()
-                                .gap_0p5()
+                                .gap_2()
+                                .px_1()
+                                .rounded(px(9.))
+                                .when(!fixed, |row| {
+                                    row.on_drop(cx.listener(
+                                        move |_list: &mut ListState<PlaylistListDelegate>,
+                                              drag: &SidebarDragPayload,
+                                              _,
+                                              _| {
+                                            let _ = drop_sender.send(SidebarAction::Drop {
+                                                from: drag.source.clone(),
+                                                to: drop_target.clone(),
+                                                account_id: drag.account_id,
+                                            });
+                                        },
+                                    ))
+                                })
+                                .child(cover)
                                 .child(
-                                    div()
-                                        .w_full()
-                                        .truncate()
-                                        .font_medium()
-                                        .child(playlist.title),
+                                    v_flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .font_medium()
+                                                .text_color(text_color)
+                                                .child(playlist.title),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(cx.theme().secondary_foreground)
+                                                .child(subtitle),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(cx.theme().secondary_foreground)
-                                        .child(subtitle),
-                                ),
-                        )
-                        .when(selected, |row| {
-                            row.child(
-                                div()
-                                    .w(px(3.))
-                                    .h(px(24.))
-                                    .rounded_full()
-                                    .bg(cx.theme().primary),
-                            )
-                        }),
-                ),
-        )
+                                .when(!fixed, |row| {
+                                    row.child(
+                                        div()
+                                            .id(("sidebar-playlist-drag", index.row))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(22.))
+                                            .rounded(px(6.))
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .cursor_move()
+                                            .child("⋮⋮")
+                                            .on_drag(
+                                                SidebarDragPayload {
+                                                    title: title_for_drag.clone(),
+                                                    source: target.clone(),
+                                                    account_id,
+                                                },
+                                                |drag, _, _, cx| {
+                                                    cx.new(|_| SidebarDragGhost {
+                                                        title: drag.title.clone(),
+                                                    })
+                                                },
+                                            ),
+                                    )
+                                })
+                                .when(!fixed, |row| {
+                                    row.child(
+                                        Button::new(format!("sidebar-visibility-{component_id}"))
+                                            .ghost()
+                                            .rounded(px(6.))
+                                            .h(px(26.))
+                                            .px_1()
+                                            .text_xs()
+                                            .tooltip(if hidden { "显示歌单" } else { "隐藏歌单" })
+                                            .child(if hidden { "显示" } else { "隐藏" })
+                                            .on_click(cx.listener(
+                                                move |_list: &mut ListState<PlaylistListDelegate>,
+                                                      _,
+                                                      _,
+                                                      _| {
+                                                    let _ = toggle_sender.send(
+                                                        SidebarAction::ToggleHidden {
+                                                            target: toggle_target.clone(),
+                                                            account_id,
+                                                        },
+                                                    );
+                                                },
+                                            )),
+                                    )
+                                })
+                                .when(self.management_mode && !fixed, |row| {
+                                    row.child(
+                                        Button::new(format!("sidebar-up-{component_id}"))
+                                            .ghost()
+                                            .rounded(px(6.))
+                                            .size(px(24.))
+                                            .p_0()
+                                            .tooltip("上移歌单")
+                                            .child("↑")
+                                            .on_click(cx.listener(
+                                                move |_list: &mut ListState<PlaylistListDelegate>,
+                                                      _,
+                                                      _,
+                                                      _| {
+                                                    let _ = up_sender.send(SidebarAction::MoveUp {
+                                                        target: up_target.clone(),
+                                                        account_id,
+                                                    });
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new(format!("sidebar-down-{component_id}"))
+                                            .ghost()
+                                            .rounded(px(6.))
+                                            .size(px(24.))
+                                            .p_0()
+                                            .tooltip("下移歌单")
+                                            .child("↓")
+                                            .on_click(cx.listener(
+                                                move |_list: &mut ListState<PlaylistListDelegate>,
+                                                      _,
+                                                      _,
+                                                      _| {
+                                                    let _ = down_sender.send(
+                                                        SidebarAction::MoveDown {
+                                                            target: down_target.clone(),
+                                                            account_id,
+                                                        },
+                                                    );
+                                                },
+                                            )),
+                                    )
+                                })
+                                .when(selected, |row| {
+                                    row.child(
+                                        div()
+                                            .w(px(3.))
+                                            .h(px(24.))
+                                            .rounded_full()
+                                            .bg(cx.theme().primary),
+                                    )
+                                }),
+                        ),
+                )
+            }
+        }
     }
 }
 
@@ -635,6 +1092,7 @@ pub struct TrackTableDelegate {
     load_more_sender: mpsc::Sender<()>,
     event_sender: mpsc::UnboundedSender<TrackTableEvent>,
     source: TrackTableSource,
+    local_playlist_id: Option<String>,
 }
 
 impl TrackTableDelegate {
@@ -658,6 +1116,7 @@ impl TrackTableDelegate {
             load_more_sender,
             event_sender,
             source,
+            local_playlist_id: None,
         }
     }
 
@@ -721,6 +1180,10 @@ impl TrackTableDelegate {
         self.playback_active = false;
         self.show_liked_actions = *playlist_id == UserPlaylistId::Liked;
         self.show_covers = !matches!(playlist_id, UserPlaylistId::Album { .. });
+        self.local_playlist_id = match playlist_id {
+            UserPlaylistId::Local { id } => Some(id.clone()),
+            _ => None,
+        };
         self.columns = track_columns(self.available_width);
     }
 
@@ -982,6 +1445,27 @@ impl TableDelegate for TrackTableDelegate {
                             )
                             .child(self.render_artists(row_ix, &track, cx)),
                     )
+                    .child({
+                        let sender = self.event_sender.clone();
+                        let track_for_add = track.as_ref().clone();
+                        div()
+                            .id(("add-track-local", row_ix))
+                            .size(px(24.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|style| style.bg(cx.theme().muted))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ =
+                                    sender.send(TrackTableEvent::AddToLocal(track_for_add.clone()));
+                            })
+                            .child("＋")
+                    })
                     .into_any_element()
             }
             "album" => {
@@ -1023,6 +1507,24 @@ impl TableDelegate for TrackTableDelegate {
                 let sender = self.event_sender.clone();
                 let hover_background = cx.theme().muted;
                 let duration = format_duration(track.duration_seconds);
+                let local_remove = self.local_playlist_id.is_some().then(|| {
+                    let sender = self.event_sender.clone();
+                    div()
+                        .id(("remove-local-track", row_ix))
+                        .h(px(24.))
+                        .px_1()
+                        .flex_shrink_0()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_xs()
+                        .hover(move |style| style.bg(hover_background))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = sender.send(TrackTableEvent::RemoveLocalTrack(row_ix));
+                        })
+                        .child("移除")
+                });
                 h_flex()
                     .debug_selector(move || format!("track-duration-{row_ix}"))
                     .w_full()
@@ -1031,6 +1533,7 @@ impl TableDelegate for TrackTableDelegate {
                     .gap_1()
                     .text_right()
                     .text_color(cx.theme().muted_foreground)
+                    .when_some(local_remove, |cell, remove| cell.child(remove))
                     .when(self.show_liked_actions, |cell| {
                         cell.child(
                             div()
@@ -1138,6 +1641,7 @@ fn playlist_subtitle(playlist: &UserPlaylist) -> String {
         UserPlaylistId::Chart { .. } => "排行榜",
         UserPlaylistId::Search { .. } => "搜索结果",
         UserPlaylistId::Recommendation { .. } => "个性化推荐",
+        UserPlaylistId::Local { .. } => "本地歌单",
     };
     if playlist.owner.is_empty() {
         format!("{kind} · {} 首", playlist.track_count)

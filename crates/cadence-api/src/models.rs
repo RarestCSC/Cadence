@@ -25,14 +25,36 @@ pub struct UserProfile {
 pub enum UserPlaylistId {
     Liked,
     Daily,
-    Created { tid: u64, dir_id: u64 },
-    Favorite { diss_id: u64 },
-    Recommended { diss_id: u64 },
-    Artist { mid: String },
-    Album { mid: String },
-    Chart { top_id: u64, period: String },
-    Search { query: String },
-    Recommendation { kind: RecommendationKind },
+    Created {
+        tid: u64,
+        dir_id: u64,
+    },
+    Favorite {
+        diss_id: u64,
+    },
+    Recommended {
+        diss_id: u64,
+    },
+    Artist {
+        mid: String,
+    },
+    Album {
+        mid: String,
+    },
+    Chart {
+        top_id: u64,
+        period: String,
+    },
+    Search {
+        query: String,
+    },
+    Recommendation {
+        kind: RecommendationKind,
+    },
+    /// 仅保存在本机的用户歌单；需要由应用侧本地存储提供曲目。
+    Local {
+        id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
@@ -194,7 +216,21 @@ pub struct SearchResults {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TrackSourceRef {
+    pub platform_id: String,
+    pub track_id: String,
+    #[serde(default)]
+    pub private_data: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Track {
+    #[serde(default)]
+    pub source_platform: String,
+    #[serde(default)]
+    pub source_label: String,
+    #[serde(default)]
+    pub alternatives: Vec<TrackSourceRef>,
     pub song_id: Option<u64>,
     #[serde(default)]
     pub song_type: u64,

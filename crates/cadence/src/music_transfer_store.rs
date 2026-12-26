@@ -102,6 +102,8 @@ mod tests {
                 playlist_id: "source".to_owned(),
             },
             target: PlatformId::qq(),
+            target_playlist_id: None,
+            new_playlist_title: None,
             status: TransferJobStatus::AwaitingConfirmation,
             created_at: 10,
             updated_at: 10,

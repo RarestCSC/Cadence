@@ -15,5 +15,5 @@ pub use login::wechat::run_wechat_login;
 pub use models::{
     Chart, ChartGroup, ChartHistory, ChartPreviewTrack, LyricResult, PlaybackOption, PlaylistPage,
     Quality, RadarTrackPage, RecommendationKind, SearchAlbum, SearchArtist, SearchPage,
-    SearchResults, Track, UserPlaylist, UserPlaylistId, UserProfile,
+    SearchResults, Track, TrackSourceRef, UserPlaylist, UserPlaylistId, UserProfile,
 };

@@ -1,5 +1,8 @@
 //! 设置页面及偏好的即时生效；序列化格式、默认值和磁盘保存由 crate::settings 管理。
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use anyhow::Context as _;
 use ashpd::desktop::file_chooser::{FileFilter, SelectedFiles};
 use cadence_api::Quality;
@@ -21,7 +24,7 @@ use crate::runtime::RUNTIME;
 use crate::settings::{
     AppSettings, ColorThemeMode, FrameRate, LyricTransition, LyricTransitionCurve,
     LyricTransitionStyle, MAX_BACKGROUND_BLUR, MAX_IMAGE_CACHE_CAPACITY, MAX_LYRIC_SCALE_PERCENT,
-    MAX_NAVIGATION_HISTORY_LIMIT, MIN_SCALE_PERCENT, TrayIconStyle, WindowDecoration,
+    MAX_NAVIGATION_HISTORY_LIMIT, MIN_SCALE_PERCENT, SearchMode, TrayIconStyle, WindowDecoration,
     default_lyric_font_families, default_monospace_font_families, default_ui_font_families,
     parse_font_families,
 };
@@ -218,10 +221,13 @@ pub(super) enum SettingsAction {
     TrayIcon(TrayIconStyle),
     WindowDecoration(WindowDecoration),
     Quality(Quality),
+    SearchMode(SearchMode),
     ImportSourceFile,
     ImportSourceUrl(String),
-    ToggleSource(usize),
-    DeleteSource(usize),
+    SelectSource(String),
+    CloseSourceDetail,
+    ToggleSource(String),
+    DeleteSource(String),
     ProgressRate(FrameRate),
     HighlightRate(FrameRate),
     ScrollRate(FrameRate),
@@ -253,6 +259,10 @@ pub(super) struct SettingsPage {
     preferences: Entity<Preferences>,
     settings_inputs: SettingsInputs,
     settings_scroll_handle: ScrollHandle,
+    selected_source_id: Option<String>,
+    detail_error: Option<String>,
+    detail_loading: HashSet<String>,
+    detail_scroll_handle: ScrollHandle,
     _preferences_subscription: Subscription,
     _input_subscriptions: Vec<Subscription>,
     #[cfg(test)]
@@ -275,6 +285,10 @@ impl SettingsPage {
             preferences,
             settings_inputs,
             settings_scroll_handle: ScrollHandle::new(),
+            selected_source_id: None,
+            detail_error: None,
+            detail_loading: HashSet::new(),
+            detail_scroll_handle: ScrollHandle::new(),
             _preferences_subscription: subscription,
             _input_subscriptions: Vec::new(),
             #[cfg(test)]
@@ -625,6 +639,240 @@ impl SettingsPage {
     }
 }
 
+impl SettingsPage {
+    pub(super) fn show_source_detail(
+        &mut self,
+        id: String,
+        needs_inspect: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_source_id = Some(id.clone());
+        self.detail_error = None;
+        if needs_inspect {
+            self.detail_loading.insert(id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn finish_source_detail_inspect(
+        &mut self,
+        id: &str,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.detail_loading.remove(id);
+        if self.selected_source_id.as_deref() == Some(id) {
+            self.detail_error = error;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn close_source_detail_if(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.selected_source_id.as_deref() == Some(id) {
+            self.selected_source_id = None;
+            self.detail_error = None;
+        }
+        self.detail_loading.remove(id);
+        cx.notify();
+    }
+
+    fn render_source_detail(
+        &mut self,
+        source: SourceScript,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let source_id = source.stable_key();
+        let loading = self.detail_loading.contains(&source_id);
+        let metadata = source.metadata.clone();
+        let text_row = |label: &'static str, value: String| {
+            h_flex()
+                .items_start()
+                .gap_3()
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_shrink_0()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().text_sm().child(value))
+        };
+        let metadata_value = |value: &str, fallback: &'static str| {
+            if value.trim().is_empty() {
+                fallback.to_owned()
+            } else {
+                value.to_owned()
+            }
+        };
+        let (author, version, description, platforms, supported) = match &metadata {
+            Some(metadata) => {
+                let platforms = metadata
+                    .platforms
+                    .iter()
+                    .map(|platform| {
+                        format!(
+                            "{}：接口 {}；声明音质 {}",
+                            platform.id,
+                            if platform.actions.is_empty() {
+                                "未声明".to_owned()
+                            } else {
+                                platform.actions.join(", ")
+                            },
+                            if platform.qualitys.is_empty() {
+                                "未声明".to_owned()
+                            } else {
+                                platform.qualitys.join(", ")
+                            }
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (
+                    metadata_value(&metadata.author, "未提供"),
+                    metadata_value(&metadata.version, "未提供"),
+                    metadata_value(&metadata.description, "未提供"),
+                    if platforms.is_empty() {
+                        "未声明平台".to_owned()
+                    } else {
+                        platforms.join("；")
+                    },
+                    metadata.cadence_supported,
+                )
+            }
+            None => {
+                let status = if loading {
+                    "正在后台检查声明（不联网、不改变启用状态）…".to_owned()
+                } else if let Some(error) = &self.detail_error {
+                    format!("未读取：{error}")
+                } else {
+                    "未读取".to_owned()
+                };
+                (
+                    status.clone(),
+                    status.clone(),
+                    status.clone(),
+                    status,
+                    false,
+                )
+            }
+        };
+        let body = v_flex()
+            .gap_4()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        Button::new("close-source-detail")
+                            .label("返回设置")
+                            .outline()
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(SettingsAction::CloseSourceDetail)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(if narrow { px(20.) } else { px(22.) })
+                            .font_semibold()
+                            .truncate()
+                            .child(source.name.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("音源脚本详情；以下为导入时检查到的声明，不代表已验证的在线播放能力。"),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted.opacity(0.35))
+                    .p_4()
+                    .child(text_row("稳定 ID", source_id.clone()))
+                    .child(text_row(
+                        "启用状态",
+                        if source.enabled {
+                            "已启用".to_owned()
+                        } else {
+                            "已禁用".to_owned()
+                        },
+                    ))
+                    .child(text_row("作者", author))
+                    .child(text_row("版本", version))
+                    .child(text_row("说明", description))
+                    .child(text_row("声明平台", platforms))
+                    .child(text_row(
+                        "Cadence 支持",
+                        if supported {
+                            "声明包含 tx 平台 musicUrl 与受支持音质，可作为 QQ 音乐播放的 LX 备用取链源".to_owned()
+                        } else {
+                            "当前 Cadence 仅接入 tx 平台 musicUrl；该脚本声明不能直接用于现有播放链".to_owned()
+                        },
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("detail-toggle-source")
+                            .label(if source.enabled { "禁用脚本" } else { "启用脚本" })
+                            .outline()
+                            .on_click(cx.listener({
+                                let id = source_id.clone();
+                                move |_, _, _, cx| {
+                                    cx.emit(SettingsAction::ToggleSource(id.clone()))
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("detail-delete-source")
+                            .label("删除脚本")
+                            .ghost()
+                            .on_click(cx.listener({
+                                let id = source_id.clone();
+                                move |_, _, _, cx| {
+                                    cx.emit(SettingsAction::DeleteSource(id.clone()))
+                                }
+                            })),
+                    ),
+            );
+        div()
+            .relative()
+            .size_full()
+            .min_h_0()
+            .child(
+                div()
+                    .id("settings-detail-scroll")
+                    .size_full()
+                    .track_scroll(&self.detail_scroll_handle)
+                    .overflow_y_scroll()
+                    .child(
+                        h_flex().w_full().items_start().justify_center().child(
+                            v_flex()
+                                .w_full()
+                                .max_w(px(760.))
+                                .gap_6()
+                                .px(page_horizontal_padding(narrow))
+                                .pt_8()
+                                .pb_8()
+                                .child(body),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
 impl Render for SettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
@@ -633,6 +881,20 @@ impl Render for SettingsPage {
         }
         let narrow = window.viewport_size().width < px(900.);
         let theme = cx.theme().clone();
+        let detail_source = self.selected_source_id.as_ref().and_then(|id| {
+            self.preferences
+                .read(cx)
+                .settings
+                .source_scripts
+                .iter()
+                .find(|source| source.stable_key() == *id)
+                .cloned()
+        });
+        if let Some(source) = detail_source {
+            return self
+                .render_source_detail(source, narrow, cx)
+                .into_any_element();
+        }
         let settings = &self.preferences.read(cx).settings;
         let font_field = |label: &'static str, detail: &'static str, input: &Entity<InputState>| {
             v_flex()
@@ -692,6 +954,27 @@ impl Render for SettingsPage {
                 )
         };
         let selected_theme_mode = settings.color_theme_mode;
+        let selected_search_mode = settings.search_mode;
+        let search_mode_buttons = SearchMode::ALL
+            .into_iter()
+            .map(|mode| {
+                let id = match mode {
+                    SearchMode::Auto => "auto",
+                    SearchMode::QqOnly => "qq-only",
+                    SearchMode::Aggregate => "aggregate",
+                };
+                Button::new(format!("search-mode-{id}"))
+                    .label(mode.label())
+                    .ghost()
+                    .flex_1()
+                    .h(px(38.))
+                    .selected(selected_search_mode == mode)
+                    .on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(SettingsAction::SearchMode(mode))),
+                    )
+            })
+            .collect::<Vec<_>>();
+        let search_mode_description = settings.search_mode.description();
         let has_background = settings.background_image.is_some();
         let background_name = settings
             .background_image
@@ -783,40 +1066,48 @@ impl Render for SettingsPage {
                             })),
                     ),
             )
-            .children(
-                settings
-                    .source_scripts
-                    .iter()
-                    .enumerate()
-                    .map(|(index, source)| {
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(source.name.clone()),
-                            )
-                            .child(
-                                Button::new(format!("toggle-source-{index}"))
-                                    .ghost()
-                                    .label(if source.enabled { "禁用" } else { "启用" })
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SettingsAction::ToggleSource(index));
-                                    })),
-                            )
-                            .child(
-                                Button::new(format!("delete-source-{index}"))
-                                    .ghost()
-                                    .label("删除")
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(SettingsAction::DeleteSource(index));
-                                    })),
-                            )
-                    })
-                    .collect::<Vec<_>>(),
-            );
+            .children(settings.source_scripts.iter().map(|source| {
+                let source_id = source.stable_key();
+                let open_id = source_id.clone();
+                let toggle_id = source_id.clone();
+                let delete_id = source_id.clone();
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(format!("open-source-{source_id}"))
+                            .ghost()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(format!(
+                                "{} · {}",
+                                source.name,
+                                if source.enabled {
+                                    "已启用"
+                                } else {
+                                    "已禁用"
+                                }
+                            )))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(SettingsAction::SelectSource(open_id.clone()));
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("toggle-source-{source_id}"))
+                            .ghost()
+                            .label(if source.enabled { "禁用" } else { "启用" })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(SettingsAction::ToggleSource(toggle_id.clone()));
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("delete-source-{source_id}"))
+                            .ghost()
+                            .label("删除")
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(SettingsAction::DeleteSource(delete_id.clone()));
+                            })),
+                    )
+            }));
         let quality_rows = Quality::ALL
             .chunks(2)
             .map(|row| {
@@ -967,6 +1258,27 @@ impl Render for SettingsPage {
                                                 .child("选择固定的亮色、暗色，或跟随系统外观"),
                                         )
                                         .child(h_flex().w_full().gap_1().children(theme_mode_buttons))
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_2()
+                                        .pt_4()
+                                        .border_t_1()
+                                        .border_color(theme.border)
+                                        .child(div().font_medium().child("搜索来源"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child("仅影响后续搜索；已打开的历史搜索页按新设置重新查询"),
+                                        )
+                                        .child(h_flex().w_full().gap_1().children(search_mode_buttons))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.secondary_foreground)
+                                                .child(search_mode_description),
+                                        )
                                 )
                                 .child(
                                     v_flex()
@@ -1305,6 +1617,19 @@ impl CadenceView {
                 self.set_window_decoration(*decoration, window, cx)
             }
             SettingsAction::Quality(quality) => self.set_preferred_playback_quality(*quality, cx),
+            SettingsAction::SearchMode(mode) => {
+                if self.preferences.read(cx).settings.search_mode != *mode {
+                    self.preferences.update(cx, |preferences, cx| {
+                        preferences.settings.search_mode = *mode;
+                        preferences.save();
+                        cx.notify();
+                    });
+                    self.browser.update(cx, |browser, cx| {
+                        browser.refresh_search_context(cx);
+                    });
+                    cx.notify();
+                }
+            }
             SettingsAction::ImportSourceFile => {
                 let selection = cx.prompt_for_paths(PathPromptOptions {
                     files: true,
@@ -1341,19 +1666,71 @@ impl CadenceView {
                 })
                 .detach();
             }
-            SettingsAction::ToggleSource(index) | SettingsAction::DeleteSource(index) => {
+            SettingsAction::SelectSource(id) => {
+                let selected = self
+                    .preferences
+                    .read(cx)
+                    .settings
+                    .source_scripts
+                    .iter()
+                    .find(|source| source.stable_key() == *id)
+                    .map(|source| {
+                        (
+                            source.stable_key(),
+                            source.code.clone(),
+                            source.metadata.is_none(),
+                        )
+                    });
+                if let Some((source_id, code, needs_inspect)) = selected {
+                    self.settings_page.update(cx, |page, page_cx| {
+                        page.show_source_detail(source_id.clone(), needs_inspect, page_cx);
+                    });
+                    if needs_inspect {
+                        self.inspect_legacy_source(source_id, code, cx);
+                    }
+                } else {
+                    self.settings_page.update(cx, |page, page_cx| {
+                        page.close_source_detail_if(id, page_cx);
+                    });
+                }
+            }
+            SettingsAction::CloseSourceDetail => {
+                self.settings_page.update(cx, |page, page_cx| {
+                    let selected = page.selected_source_id.clone().unwrap_or_default();
+                    page.close_source_detail_if(&selected, page_cx);
+                });
+            }
+            SettingsAction::ToggleSource(id) => {
                 self.preferences.update(cx, |preferences, cx| {
-                    let sources = &mut preferences.settings.source_scripts;
-                    if let Some(source) = sources.get_mut(*index) {
-                        if matches!(action, SettingsAction::ToggleSource(_)) {
-                            source.enabled = !source.enabled;
-                        } else {
-                            sources.remove(*index);
-                        }
+                    if let Some(source) = preferences
+                        .settings
+                        .source_scripts
+                        .iter_mut()
+                        .find(|source| source.stable_key() == *id)
+                    {
+                        source.enabled = !source.enabled;
                         preferences.save();
                         cx.notify();
                     }
                 });
+            }
+            SettingsAction::DeleteSource(id) => {
+                let mut removed = false;
+                self.preferences.update(cx, |preferences, cx| {
+                    let sources = &mut preferences.settings.source_scripts;
+                    let before = sources.len();
+                    sources.retain(|source| source.stable_key() != *id);
+                    removed = sources.len() != before;
+                    if removed {
+                        preferences.save();
+                        cx.notify();
+                    }
+                });
+                if removed {
+                    self.settings_page.update(cx, |page, page_cx| {
+                        page.close_source_detail_if(id, page_cx);
+                    });
+                }
             }
             SettingsAction::ProgressRate(rate) => self.set_progress_frame_rate(*rate, window, cx),
             SettingsAction::HighlightRate(rate) => {
@@ -1405,6 +1782,50 @@ impl CadenceView {
                 lyrics,
             } => self.set_font_settings(ui.clone(), monospace.clone(), lyrics.clone(), window, cx),
         }
+    }
+
+    fn inspect_legacy_source(&mut self, id: String, code: Arc<str>, cx: &mut Context<Self>) {
+        let code_snapshot = code.to_string();
+        let task_code = code_snapshot.clone();
+        let task = RUNTIME.spawn(async move {
+            tokio::task::spawn_blocking(move || SourceScript::inspect_metadata(&task_code))
+                .await
+                .context("脚本声明检查任务异常退出")?
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = task.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let error = result.as_ref().err().map(|error| format!("{error:#}"));
+                if let Ok(metadata) = &result {
+                    let metadata = metadata.clone();
+                    let identity = id.clone();
+                    let code_snapshot = code_snapshot.clone();
+                    this.preferences.update(cx, |preferences, cx| {
+                        if let Some(source) =
+                            preferences
+                                .settings
+                                .source_scripts
+                                .iter_mut()
+                                .find(|source| {
+                                    source.stable_key() == identity
+                                        && source.code.as_ref() == code_snapshot.as_str()
+                                })
+                            && source.metadata.is_none()
+                        {
+                            source.metadata = Some(metadata);
+                            preferences.save();
+                            cx.notify();
+                        }
+                    });
+                }
+                this.settings_page.update(cx, |page, cx| {
+                    page.finish_source_detail_inspect(&id, error, cx);
+                });
+            });
+        })
+        .detach();
     }
 
     fn finish_source_import(

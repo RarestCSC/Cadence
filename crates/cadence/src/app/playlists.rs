@@ -13,6 +13,7 @@ use gpui_component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::Input,
     table::DataTable,
     v_flex,
 };
@@ -298,6 +299,10 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let UserPlaylistId::Local { id } = &playlist.id {
+            self.open_local_playlist(id.clone(), Some(window), true, cx);
+            return;
+        }
         if self.account.read(cx).id().is_none() {
             self.open_login(cx);
             return;
@@ -366,7 +371,7 @@ impl BrowserView {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_playlist(
         &mut self,
-        playlist: UserPlaylist,
+        mut playlist: UserPlaylist,
         selected_index: Option<usize>,
         force_refresh: bool,
         cache_policy: PlaylistCachePolicy,
@@ -374,7 +379,11 @@ impl BrowserView {
         resource: Option<SharedPlaylistResource>,
         cx: &mut Context<Self>,
     ) {
-        if self.account.read(cx).id().is_none() {
+        let local_id = match &playlist.id {
+            UserPlaylistId::Local { id } => Some(id.clone()),
+            _ => None,
+        };
+        if local_id.is_none() && self.account.read(cx).id().is_none() {
             self.open_login(cx);
             return;
         }
@@ -385,9 +394,23 @@ impl BrowserView {
         self.playlist.force_refresh = force_refresh;
         self.playlist.selected_index = selected_index;
         self.playlist.pending_scroll_position = Some(scroll_position);
-        if let Some(index) = selected_index {
+        if let Some(local_id) = &local_id {
+            self.playlist_list.update(cx, |list, cx| {
+                list.delegate_mut().set_selected_target(
+                    crate::library::SidebarPlaylistTarget::Local(local_id.clone()),
+                );
+                cx.notify();
+            });
+        } else if let Some(index) = selected_index {
             self.playlist_list.update(cx, |list, cx| {
                 list.delegate_mut().set_selected(index);
+                cx.notify();
+            });
+        } else {
+            self.playlist_list.update(cx, |list, cx| {
+                list.delegate_mut().set_selected_target(
+                    crate::library::SidebarPlaylistTarget::Cloud(playlist.id.clone()),
+                );
                 cx.notify();
             });
         }
@@ -397,14 +420,39 @@ impl BrowserView {
             table.refresh(cx);
             cx.notify();
         });
+        let local_snapshot = local_id
+            .as_ref()
+            .and_then(|id| self.local_playlists.read(cx).state.playlist(id).cloned());
+        if let Some(local) = &local_snapshot {
+            playlist = local.as_user_playlist();
+        }
         let resource = resource.unwrap_or_else(|| {
             self.page_resource_cache.playlist(
-                self.account.read(cx).id().unwrap_or(0),
+                if local_id.is_some() {
+                    0
+                } else {
+                    self.account.read(cx).id().unwrap_or(0)
+                },
                 playlist.clone(),
                 force_refresh,
                 cache_policy,
             )
         });
+        if let Some(local) = &local_snapshot {
+            let tracks = local
+                .tracks
+                .iter()
+                .map(|track| Arc::new(track.to_track()))
+                .collect::<Vec<_>>();
+            let mut state = lock_resource(&resource);
+            state.apply_page(
+                playlist.clone(),
+                tracks,
+                false,
+                local.tracks.len() as u64,
+                0,
+            );
+        }
         let (playlist, tracks, has_more, loading, loaded) = {
             let mut state = lock_resource(&resource);
             if matches!(playlist.id, UserPlaylistId::Chart { .. }) {
@@ -442,6 +490,14 @@ impl BrowserView {
     }
 
     pub(super) fn load_playlist_page(&mut self, cx: &mut Context<Self>) {
+        if self
+            .playlist
+            .selected
+            .as_ref()
+            .is_some_and(|playlist| matches!(playlist.id, UserPlaylistId::Local { .. }))
+        {
+            return;
+        }
         let Some(credential) = self.account.read(cx).credential.clone() else {
             return;
         };
@@ -547,6 +603,20 @@ impl BrowserView {
         let Some(playlist) = self.playlist.selected.clone() else {
             return;
         };
+        if let UserPlaylistId::Local { id } = &playlist.id {
+            let reason = self
+                .local_playlists
+                .read(cx)
+                .state
+                .playlist(id)
+                .and_then(|local| local.tracks.get(index))
+                .and_then(|track| track.unplayable_reason.clone());
+            if let Some(reason) = reason {
+                self.notify_error(reason, cx);
+                cx.notify();
+                return;
+            }
+        }
         self.select_playlist_track(playlist, tracks, has_more, index, cx);
     }
 
@@ -898,6 +968,25 @@ impl BrowserView {
         };
         let chart_period = matches!(playlist.id, UserPlaylistId::Chart { .. })
             .then(|| self.render_chart_period(&playlist, cx));
+        let local_id = match &playlist.id {
+            UserPlaylistId::Local { id } => Some(id.clone()),
+            _ => None,
+        };
+        let local_unplayable_note = local_id.as_ref().and_then(|id| {
+            let local = self.local_playlists.read(cx).state.playlist(id)?;
+            let unplayable = local
+                .tracks
+                .iter()
+                .filter(|track| track.unplayable_reason.is_some())
+                .count();
+            (unplayable > 0).then(|| {
+                format!(
+                    "含 {unplayable} 首仅保存目录引用的不可播放曲目，播放时会提示原因且不会下载音频"
+                )
+            })
+        });
+        let can_import_qq = local_id.is_none() && self.account.read(cx).id().is_some();
+        let import_playlist = playlist.clone();
         let has_metadata = owner_identity.is_some() || chart_period.is_some();
         div()
             .min_h(if narrow {
@@ -998,36 +1087,129 @@ impl BrowserView {
                                     ),
                             )
                             .child(
-                                h_flex().pt_2().child(
-                                    Button::new("play-all")
-                                        .primary()
-                                        .rounded(px(999.))
-                                        .h(px(44.))
-                                        .min_w(px(44.))
-                                        .px_4()
-                                        .tooltip("从第一首开始播放")
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .text_color(theme.primary_foreground)
-                                                .child(media_icon(
-                                                    MediaIcon::Play,
-                                                    self.preferences
-                                                        .read(cx)
-                                                        .color_theme
-                                                        .palette()
-                                                        .primary_foreground,
-                                                    px(17.),
-                                                ))
-                                                .child("播放全部"),
+                                h_flex()
+                                    .pt_2()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("play-all")
+                                            .primary()
+                                            .rounded(px(999.))
+                                            .h(px(44.))
+                                            .min_w(px(44.))
+                                            .px_4()
+                                            .tooltip("从第一首开始播放")
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .text_color(theme.primary_foreground)
+                                                    .child(media_icon(
+                                                        MediaIcon::Play,
+                                                        self.preferences
+                                                            .read(cx)
+                                                            .color_theme
+                                                            .palette()
+                                                            .primary_foreground,
+                                                        px(17.),
+                                                    ))
+                                                    .child("播放全部"),
+                                            )
+                                            .when(!has_tracks, |button| {
+                                                button.bg(theme.button_primary)
+                                            })
+                                            .disabled(!has_tracks)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.select_track(0, cx)
+                                            })),
+                                    )
+                                    .when(can_import_qq, |row| {
+                                        let playlist = import_playlist.clone();
+                                        row.child(
+                                            Button::new("import-qq-to-local")
+                                                .outline()
+                                                .rounded(px(999.))
+                                                .h(px(44.))
+                                                .label("导入到本地")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.start_qq_import_to_local(&playlist, cx);
+                                                })),
                                         )
-                                        .when(!has_tracks, |button| button.bg(theme.button_primary))
-                                        .disabled(!has_tracks)
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.select_track(0, cx)),
+                                    }),
+                            )
+                            .when_some(local_id, |column, id| {
+                                let rename_id = id.clone();
+                                let delete_id = id.clone();
+                                let copy_id = id.clone();
+                                column.child(
+                                    h_flex()
+                                        .pt_1()
+                                        .gap_2()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .child(
+                                            Input::new(&self.local_title_input)
+                                                .w(px(160.))
+                                                .h(px(34.))
+                                                .aria_label("重命名本地歌单"),
+                                        )
+                                        .child(
+                                            Button::new("rename-local-playlist")
+                                                .outline()
+                                                .label("重命名")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        let title = this
+                                                            .local_title_input
+                                                            .read(cx)
+                                                            .value()
+                                                            .trim()
+                                                            .to_owned();
+                                                        if title.is_empty() {
+                                                            this.notify_error(
+                                                                "歌单名称不能为空",
+                                                                cx,
+                                                            );
+                                                            return;
+                                                        }
+                                                        if this.rename_local_playlist(
+                                                            &rename_id, &title, cx,
+                                                        ) {
+                                                            this.local_title_input.update(
+                                                                cx,
+                                                                |input, cx| {
+                                                                    input.set_value(
+                                                                        String::new(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("copy-local-playlist")
+                                                .outline()
+                                                .label("复制到本地歌单")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.copy_local_playlist_preview(&copy_id, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("delete-local-playlist")
+                                                .ghost()
+                                                .label("删除歌单")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.delete_local_playlist(&delete_id, cx);
+                                                })),
                                         ),
-                                ),
-                            ),
+                                )
+                            })
+                            .when_some(local_unplayable_note, |column, note| {
+                                column.child(
+                                    div().pt_1().text_xs().text_color(theme.danger).child(note),
+                                )
+                            }),
                     ),
             )
             .into_any_element()
@@ -1056,11 +1238,13 @@ impl BrowserView {
         } else {
             self.render_playlist_header(compact, narrow, scale_factor, cx)
         };
+        let transfer_panel = self.render_local_transfer_panel(cx);
         v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .child(header)
+            .when_some(transfer_panel, |this, panel| this.child(panel))
             .child(
                 div()
                     .flex_1()

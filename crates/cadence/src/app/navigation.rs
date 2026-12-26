@@ -8,13 +8,15 @@ use cadence_api::{
     UserPlaylistId,
 };
 use gpui::{App, Context, Pixels, Window, px};
-use gpui_component::IndexPath;
 use hashbrown::HashMap;
 
 use crate::icons::MediaIcon;
 use crate::settings::DEFAULT_NAVIGATION_HISTORY_LIMIT;
 
 use super::browser::BrowserView;
+use super::search_provider::{
+    SearchContext, SearchOffsets, SearchRound, SearchSourceStatus, SongsPageRound,
+};
 use super::{LIBRARY_CACHE_TTL, SEARCH_PAGE_SIZE, unix_timestamp_secs};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -191,6 +193,11 @@ pub(super) struct SearchResource {
     pub(super) loading: bool,
     pub(super) loading_more: [bool; 4],
     pub(super) error: Option<String>,
+    pub(super) context: Option<SearchContext>,
+    pub(super) source_status: Vec<SearchSourceStatus>,
+    pub(super) qq_offsets: SearchOffsets,
+    pub(super) itunes_offset: u64,
+    pub(super) category_errors: [Option<String>; 4],
 }
 
 impl SearchResource {
@@ -208,12 +215,189 @@ impl SearchResource {
         }
     }
 
+    pub(super) fn set_source_status(&mut self, status: SearchSourceStatus) {
+        if let Some(current) = self
+            .source_status
+            .iter_mut()
+            .find(|current| current.provider == status.provider)
+        {
+            *current = status;
+        } else {
+            self.source_status.push(status);
+        }
+    }
+
+    // 首轮四类与聚合目录只写一次共享结果；失败类别保留空页和其他类别的成功结果。
+    pub(super) fn apply_search_round(&mut self, context: SearchContext, round: SearchRound) {
+        self.loading = false;
+        self.loading_more = [false; 4];
+        self.context = Some(context.clone());
+        self.category_errors = [None, None, None, None];
+        self.qq_offsets.songs = round.songs.qq_next;
+        self.itunes_offset = round.songs.itunes_next;
+
+        let songs_status = round.songs.status_for();
+        let songs_qq_error = round.songs.qq_error.clone();
+        let itunes_error = round.songs.itunes_error.clone();
+        let itunes_count = round.songs.itunes_count;
+        let songs_has_more = round.songs.has_more();
+        let songs_items = round.songs.merged;
+        if songs_items.is_empty() {
+            self.category_errors[SearchCategory::Songs.index()] =
+                match (&songs_qq_error, &itunes_error) {
+                    (Some(qq), Some(itunes)) => Some(format!("{qq}；{itunes}")),
+                    (Some(error), None) | (None, Some(error)) => Some(error.clone()),
+                    _ => None,
+                };
+        }
+        let songs_next = songs_items.len() as u64;
+        fn build_page<T>(items: Vec<T>, has_more: bool, next_offset: u64) -> SharedSearchPage<T> {
+            SharedSearchPage {
+                items: share_items(items),
+                has_more,
+                next_offset,
+            }
+        }
+
+        let mut artists_error = None;
+        let artists = match round.artists {
+            Ok(page) => {
+                self.qq_offsets.artists = page.next_offset;
+                build_page(page.items, page.has_more, page.next_offset)
+            }
+            Err(error) => {
+                self.category_errors[SearchCategory::Artists.index()] = Some(error.clone());
+                artists_error = Some(error);
+                build_page(Vec::new(), false, self.qq_offsets.artists)
+            }
+        };
+        let mut albums_error = None;
+        let albums = match round.albums {
+            Ok(page) => {
+                self.qq_offsets.albums = page.next_offset;
+                build_page(page.items, page.has_more, page.next_offset)
+            }
+            Err(error) => {
+                self.category_errors[SearchCategory::Albums.index()] = Some(error.clone());
+                albums_error = Some(error);
+                build_page(Vec::new(), false, self.qq_offsets.albums)
+            }
+        };
+        let mut playlists_error = None;
+        let playlists = match round.playlists {
+            Ok(page) => {
+                self.qq_offsets.playlists = page.next_offset;
+                build_page(page.items, page.has_more, page.next_offset)
+            }
+            Err(error) => {
+                self.category_errors[SearchCategory::Playlists.index()] = Some(error.clone());
+                playlists_error = Some(error);
+                build_page(Vec::new(), false, self.qq_offsets.playlists)
+            }
+        };
+
+        let qq_failures = [
+            songs_qq_error.as_ref(),
+            artists_error.as_ref(),
+            albums_error.as_ref(),
+            playlists_error.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+        let qq_ok = qq_failures.is_empty();
+        let mut qq_message = if qq_failures.is_empty() {
+            songs_status.message.clone()
+        } else {
+            format!("部分失败：{}", qq_failures.join("；"))
+        };
+        if !qq_ok && songs_qq_error.is_some() && itunes_error.is_none() && itunes_count > 0 {
+            qq_message.push_str(&format!("；单曲列表仅显示 Apple iTunes {itunes_count} 首"));
+        }
+        self.set_source_status(SearchSourceStatus {
+            provider: super::search_provider::SearchProvider::Qq,
+            ok: qq_ok,
+            message: qq_message,
+        });
+        if context.has_itunes() {
+            let message = match &itunes_error {
+                Some(error) => error.clone(),
+                None => format!("目录返回 {itunes_count} 首曲目（仅目录信息，不提供音频）"),
+            };
+            self.set_source_status(SearchSourceStatus {
+                provider: super::search_provider::SearchProvider::Itunes,
+                ok: itunes_error.is_none(),
+                message,
+            });
+        } else {
+            self.source_status
+                .retain(|status| status.provider != super::search_provider::SearchProvider::Itunes);
+        }
+
+        let all_empty = songs_items.is_empty()
+            && artists.items.is_empty()
+            && albums.items.is_empty()
+            && playlists.items.is_empty();
+        let all_qq_failed = qq_failures.len() == 4;
+        let songs_failed =
+            songs_qq_error.is_some() && (itunes_error.is_some() || !context.has_itunes());
+        self.error = (all_empty && all_qq_failed && songs_failed).then(|| {
+            self.category_errors
+                .iter()
+                .flatten()
+                .next()
+                .map(|error| format!("搜索失败：{error}"))
+                .unwrap_or_else(|| "搜索失败：所有来源均不可用".to_owned())
+        });
+        self.results = Some(SharedSearchResults {
+            songs: build_page(songs_items, songs_has_more, songs_next),
+            artists,
+            albums,
+            playlists,
+        });
+    }
+
+    pub(super) fn replace_songs_round(&mut self, round: SongsPageRound, append: bool) {
+        self.qq_offsets.songs = round.qq_next;
+        self.itunes_offset = round.itunes_next;
+        let status = round.status_for();
+        self.set_source_status(SearchSourceStatus {
+            provider: super::search_provider::SearchProvider::Qq,
+            ok: status.ok,
+            message: status.message,
+        });
+        let has_more = round.has_more();
+        if let Some(results) = self.results.as_mut() {
+            let incoming = if append {
+                let existing = results.songs.items.clone();
+                super::search_provider::dedup_append_tracks(&existing, round.merged)
+            } else {
+                round.merged
+            };
+            if append {
+                results.songs.items.extend(share_items(incoming));
+            } else {
+                results.songs.items = share_items(incoming);
+            }
+            results.songs.has_more = has_more;
+            results.songs.next_offset = results.songs.items.len() as u64;
+        }
+    }
+
+    pub(super) fn apply_results_with_mode(&mut self, result: anyhow::Result<SearchResults>) {
+        self.apply_results(result);
+    }
+
     pub(super) fn apply_more_results(
         &mut self,
         category: SearchCategory,
         result: anyhow::Result<SearchMoreResults>,
     ) {
         self.loading_more[category.index()] = false;
+        if result.is_ok() {
+            self.category_errors[category.index()] = None;
+        }
         // 不同类别可以同时补页；成功回填不能清除另一个类别刚写入的错误。
         match (self.results.as_mut(), result) {
             (Some(results), Ok(SearchMoreResults::Songs(page))) => {
@@ -229,7 +413,9 @@ impl SearchResource {
                 append_shared_search_page(&mut results.playlists, page)
             }
             (_, Err(error)) => {
-                self.error = Some(format!("继续加载搜索结果失败：{error:#}"));
+                let message = format!("继续加载搜索结果失败：{error:#}");
+                self.category_errors[category.index()] = Some(message.clone());
+                self.error = Some(message);
             }
             _ => {}
         }
@@ -310,8 +496,10 @@ impl PlaylistResource {
     }
 
     pub(super) fn is_fresh(&self, now_secs: u64) -> bool {
-        matches!(self.playlist.id, UserPlaylistId::Search { .. })
-            || now_secs.saturating_sub(self.fetched_at_secs) < LIBRARY_CACHE_TTL.as_secs()
+        matches!(
+            self.playlist.id,
+            UserPlaylistId::Search { .. } | UserPlaylistId::Local { .. }
+        ) || now_secs.saturating_sub(self.fetched_at_secs) < LIBRARY_CACHE_TTL.as_secs()
     }
 
     pub(super) fn apply_page(
@@ -378,14 +566,14 @@ pub(super) type SharedPlaylistResource = Arc<Mutex<PlaylistResource>>;
 #[derive(Default)]
 pub(super) struct PageResourceCache {
     // 强引用来自当前页、历史记录和未结束的请求；索引本身不延长页面资源的寿命。
-    searches: HashMap<(u64, String), Weak<Mutex<SearchResource>>>,
+    searches: HashMap<(SearchContext, String), Weak<Mutex<SearchResource>>>,
     artists: HashMap<(u64, String), Weak<Mutex<ArtistResource>>>,
     playlists: HashMap<(u64, UserPlaylistId), Weak<Mutex<PlaylistResource>>>,
 }
 
 impl PageResourceCache {
-    pub(super) fn search(&mut self, account_id: u64, query: &str) -> SharedSearchResource {
-        let key = (account_id, query.to_owned());
+    pub(super) fn search(&mut self, context: SearchContext, query: &str) -> SharedSearchResource {
+        let key = (context, query.to_owned());
         if let Some(resource) = self.searches.get(&key).and_then(Weak::upgrade) {
             return resource;
         }
@@ -619,6 +807,15 @@ impl NavigationHistory {
 }
 
 impl BrowserView {
+    pub(super) fn current_search_context(&self, cx: &App) -> SearchContext {
+        let account = self.account.read(cx);
+        SearchContext::resolve(
+            self.preferences.read(cx).settings.search_mode,
+            account.id(),
+            account.generation(),
+        )
+    }
+
     pub(super) fn current_search_scroll_offsets(&self, cx: &App) -> [Pixels; 4] {
         let mut offsets = self.search.scroll_offsets;
         if !self.search.pending_scroll {
@@ -770,10 +967,18 @@ impl BrowserView {
                     input.set_value(query.clone(), window, cx);
                 });
                 self.search.query = query.clone();
-                let resource = resource.unwrap_or_else(|| {
-                    self.page_resource_cache
-                        .search(self.account.read(cx).id().unwrap_or(0), &query)
-                });
+                let context = self.current_search_context(cx);
+                let resource = match resource {
+                    Some(resource)
+                        if lock_resource(&resource)
+                            .context
+                            .as_ref()
+                            .is_none_or(|current| current == &context) =>
+                    {
+                        resource
+                    }
+                    _ => self.page_resource_cache.search(context, &query),
+                };
                 self.search.resource = Some(resource.clone());
                 self.search.pending_results_sync = true;
                 self.start_search(resource, query, cx);
@@ -820,7 +1025,7 @@ impl BrowserView {
                 resource,
             } => {
                 self.playlist_list.update(cx, |list, cx| {
-                    list.set_selected_index(selected_index.map(IndexPath::new), window, cx);
+                    list.set_selected_index(None, window, cx);
                 });
                 self.open_playlist(
                     playlist,
@@ -876,9 +1081,8 @@ impl BrowserView {
             return;
         }
         window.blur(cx);
-        let resource = self
-            .page_resource_cache
-            .search(self.account.read(cx).id().unwrap_or(0), &query);
+        let context = self.current_search_context(cx);
+        let resource = self.page_resource_cache.search(context, &query);
         let target = NavigationPage::Search {
             query,
             category: SearchCategory::Songs,
@@ -889,6 +1093,18 @@ impl BrowserView {
         let current = self.current_navigation_page(cx);
         self.record_navigation(current, &target, window, cx);
         self.apply_navigation_page(target, window, cx);
+    }
+
+    pub(super) fn refresh_search_context(&mut self, cx: &mut Context<Self>) {
+        if self.main_content != MainContent::Search || self.search.query.trim().is_empty() {
+            return;
+        }
+        let context = self.current_search_context(cx);
+        let query = self.search.query.clone();
+        let resource = self.page_resource_cache.search(context, &query);
+        self.search.resource = Some(resource.clone());
+        self.search.pending_results_sync = true;
+        self.start_search(resource, query, cx);
     }
 
     pub(super) fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -41,6 +41,9 @@ use crate::singleflight::SingleFlight;
 
 fn track(mid: &str) -> Track {
     Track {
+        source_platform: String::new(),
+        source_label: String::new(),
+        alternatives: Vec::new(),
         song_id: None,
         song_type: 0,
         mid: mid.to_owned(),
@@ -720,9 +723,25 @@ fn playlist_at_scroll_position(
 #[test]
 fn test_page_resource_lifetime() {
     let mut cache = PageResourceCache::default();
-    let search = cache.search(7, "same query");
-    assert!(Arc::ptr_eq(&search, &cache.search(7, "same query")));
-    assert!(!Arc::ptr_eq(&search, &cache.search(8, "same query")));
+    let context = crate::app::search_provider::SearchContext::resolve(
+        crate::settings::SearchMode::Auto,
+        Some(7),
+        0,
+    );
+    let other_context = crate::app::search_provider::SearchContext::resolve(
+        crate::settings::SearchMode::Auto,
+        Some(8),
+        0,
+    );
+    let search = cache.search(context.clone(), "same query");
+    assert!(Arc::ptr_eq(
+        &search,
+        &cache.search(context.clone(), "same query")
+    ));
+    assert!(!Arc::ptr_eq(
+        &search,
+        &cache.search(other_context, "same query")
+    ));
     let artist = cache.artist(7, "artist");
     assert!(Arc::ptr_eq(&artist, &cache.artist(7, "artist")));
     assert!(!Arc::ptr_eq(&artist, &cache.artist(8, "artist")));

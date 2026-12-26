@@ -21,6 +21,7 @@ mod preferences;
 mod progress_view;
 mod queue;
 mod search;
+mod search_provider;
 mod settings;
 mod xiaoyue;
 
@@ -308,6 +309,7 @@ impl CadenceView {
                 preferences.clone(),
                 playback.clone(),
                 settings_page.clone(),
+                music_transfer.clone(),
                 cx,
             )
         });

@@ -442,7 +442,7 @@ enum PlaybackLoadEvent {
 // 只准备音源，不读取或修改界面状态；返回后仍由 GPUI 接收端检查播放版本。
 async fn prepare_playback_stream(
     audio_cache: &AudioCache,
-    client: &ProtocolClient,
+    client: Option<&ProtocolClient>,
     credential: Option<&CredentialSession>,
     track: &Track,
     desired_quality: Quality,
@@ -450,6 +450,22 @@ async fn prepare_playback_stream(
     reused_options: Option<Vec<PlaybackOption>>,
     sender: &mpsc::Sender<PlaybackLoadEvent>,
 ) -> anyhow::Result<(PreparedStream, PlaybackLocation, Vec<Quality>)> {
+    let platform = if track.source_platform.trim().is_empty() {
+        "qq"
+    } else {
+        track.source_platform.trim()
+    };
+    if platform != "qq" {
+        let label = if track.source_label.trim().is_empty() {
+            platform
+        } else {
+            track.source_label.trim()
+        };
+        anyhow::bail!(
+            "“{}”来自 {label} 目录，仅保存歌单引用与元数据，尚未接入可验证的播放音源；不会下载音频或同名替换",
+            track.title
+        );
+    }
     for script in source_scripts.iter().filter(|script| script.enabled) {
         let script_playback = match fetch_playback(script, track, desired_quality).await {
             Ok(playback) => playback,
@@ -488,7 +504,12 @@ async fn prepare_playback_stream(
         ));
     }
     let Some(credential) = credential else {
-        anyhow::bail!("未登录 QQ 音乐，且没有可用的已启用 LX 三方音源");
+        anyhow::bail!(
+            "未登录 QQ 音乐，且没有可用的已启用 LX 三方音源；请启用受支持的 LX 音源或登录 QQ 音乐"
+        );
+    };
+    let Some(client) = client else {
+        anyhow::bail!("QQ 音乐客户端不可用，无法回退到 QQ 音乐播放");
     };
     // 旧地址可能已过期；复用失败后重新解析音源，再尝试当前可用的音质。
     let reused_stream = if let Some(options) = reused_options
@@ -591,11 +612,28 @@ impl Playback {
             cx.notify();
             return;
         };
-        let Some(client) = self.protocol_client.clone() else {
-            self.notify_error("QQ 音乐客户端不可用", cx);
+        let client = self.protocol_client.clone();
+        let platform = if track.source_platform.trim().is_empty() {
+            "qq"
+        } else {
+            track.source_platform.trim()
+        };
+        if platform != "qq" {
+            let label = if track.source_label.trim().is_empty() {
+                platform
+            } else {
+                track.source_label.trim()
+            };
+            self.notify_error(
+                format!(
+                    "“{}”来自 {label} 目录，仅保存歌单引用与元数据，尚未接入可验证的播放音源；不会下载音频或同名替换",
+                    track.title
+                ),
+                cx,
+            );
             cx.notify();
             return;
-        };
+        }
 
         let (desired_quality, source_scripts) = {
             let settings = &self.preferences.read(cx).settings;
@@ -628,8 +666,7 @@ impl Playback {
             .track()
             .is_some_and(|current| current.mid == track.mid);
         let playback = cx.weak_entity();
-        if let Some(credential) = credential.clone() {
-            let client = client.clone();
+        if let (Some(credential), Some(client)) = (credential.clone(), client.clone()) {
             self.lyrics.update(cx, |lyrics, cx| {
                 lyrics.ensure_track_lyrics(
                     client,
@@ -675,7 +712,7 @@ impl Playback {
             let result = async {
                 let (stream, location, available_qualities) = prepare_playback_stream(
                     &audio_cache,
-                    &client,
+                    client.as_ref(),
                     credential.as_ref(),
                     &track,
                     desired_quality,
@@ -751,8 +788,8 @@ impl Playback {
                                     this.wake_playback_tick();
                                 }
                                 Err(error) => {
+                                    // 源不可用/未登录/无音源时保留当前队列位置，避免继续自动跳歌形成循环。
                                     this.notify_error(error, cx);
-                                    this.play_next(false, cx);
                                 }
                             }
                         }

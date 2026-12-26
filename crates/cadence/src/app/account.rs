@@ -127,6 +127,10 @@ impl Account {
         self.snapshot().map(|credential| credential.music_id)
     }
 
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn revoke(&mut self) {
         // 版本失效和音频停止由跨领域退出流程先完成；这里不重置版本或删除钥匙串。
         self.state = AccountState::SignedOut;

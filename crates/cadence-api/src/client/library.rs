@@ -388,6 +388,9 @@ impl ProtocolClient {
             UserPlaylistId::Search { .. } => {
                 bail!("搜索播放队列只能从本地缓存恢复")
             }
+            UserPlaylistId::Local { .. } => {
+                bail!("本地歌单只能从本机存储读取")
+            }
             UserPlaylistId::Recommendation { .. } => {
                 bail!("推荐播放队列不使用歌单详情接口")
             }
@@ -472,7 +475,8 @@ impl ProtocolClient {
             | UserPlaylistId::Chart { .. }
             | UserPlaylistId::Album { .. }
             | UserPlaylistId::Search { .. }
-            | UserPlaylistId::Recommendation { .. } => {
+            | UserPlaylistId::Recommendation { .. }
+            | UserPlaylistId::Local { .. } => {
                 bail!("该媒体集合不使用歌单详情接口")
             }
         };
@@ -681,6 +685,9 @@ pub(super) fn parse_track(value: &Value) -> Result<Track> {
         .or_else(|| album_cover_url(&album_mid));
 
     Ok(Track {
+        source_platform: "qq".to_owned(),
+        source_label: "QQ 音乐".to_owned(),
+        alternatives: Vec::new(),
         song_id: integer_field(value, &["id", "songid", "songId"]),
         song_type: integer_field(value, &["type", "songtype", "songType"]).unwrap_or_default(),
         mid,

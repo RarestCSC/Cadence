@@ -15,10 +15,12 @@ use super::{
     account::{Account, AccountState},
     preferences::Preferences,
 };
+use tokio::sync::mpsc;
+
 use crate::{
     http::cached_image_source,
     icons::{MediaIcon, cadence_brand, media_icon_hsla},
-    library::PlaylistListDelegate,
+    library::{PlaylistListDelegate, SidebarAction, SidebarPlaylistTarget},
 };
 
 #[derive(PartialEq)]
@@ -410,9 +412,10 @@ impl Render for NavigationView {
     }
 }
 
-pub(super) struct SelectPlaylist(pub(super) usize);
+pub(super) struct SelectPlaylist(pub(super) SidebarPlaylistTarget);
 pub(super) struct SidebarView {
     playlist_list: Entity<ListState<PlaylistListDelegate>>,
+    action_sender: mpsc::UnboundedSender<SidebarAction>,
     window_drag_pressed: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -421,18 +424,26 @@ impl SidebarView {
     pub(super) fn new(
         preferences: Entity<Preferences>,
         playlist_list: Entity<ListState<PlaylistListDelegate>>,
+        action_sender: mpsc::UnboundedSender<SidebarAction>,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscriptions = vec![
             cx.observe(&preferences, |_, _, cx| cx.notify()),
-            cx.subscribe(&playlist_list, |_, _, event: &ListEvent, cx| {
-                if let ListEvent::Select(index) | ListEvent::Confirm(index) = event {
-                    cx.emit(SelectPlaylist(index.row));
+            cx.subscribe(&playlist_list, |this, _, event: &ListEvent, cx| {
+                if let ListEvent::Select(index) | ListEvent::Confirm(index) = event
+                    && let Some(target) = this
+                        .playlist_list
+                        .read(cx)
+                        .delegate()
+                        .entry_target(index.row)
+                {
+                    cx.emit(SelectPlaylist(target));
                 }
             }),
         ];
         Self {
             playlist_list,
+            action_sender,
             window_drag_pressed: false,
             _subscriptions: subscriptions,
         }
@@ -464,6 +475,7 @@ impl SidebarView {
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let managing = self.playlist_list.read(cx).delegate().management_mode();
         let client_decorations = matches!(window.window_decorations(), Decorations::Client { .. });
         let logo = h_flex()
             .id("window-drag-logo")
@@ -505,9 +517,52 @@ impl Render for SidebarView {
                                     px(20.),
                                 )),
                         )
-                        .child(div().font_semibold().child("音乐库")),
+                        .child(div().font_semibold().child("音乐库"))
+                        .child(
+                            Button::new("create-local-playlist")
+                                .ghost()
+                                .rounded(px(8.))
+                                .h(px(28.))
+                                .px_2()
+                                .text_xs()
+                                .tooltip("新建本地歌单")
+                                .label("新建")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    let _ =
+                                        this.action_sender.send(SidebarAction::CreateLocalPlaylist);
+                                })),
+                        )
+                        .child(
+                            Button::new("manage-playlists")
+                                .ghost()
+                                .rounded(px(8.))
+                                .h(px(28.))
+                                .px_2()
+                                .text_xs()
+                                .tooltip("管理歌单排序与隐藏")
+                                .label(if managing { "完成" } else { "管理" })
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    let _ =
+                                        this.action_sender.send(SidebarAction::ToggleManagement);
+                                })),
+                        ),
                 ),
             )
+            .when(managing, |this| {
+                this.child(
+                    h_flex().px_4().pb_1().child(
+                        Button::new("restore-hidden-playlists")
+                            .ghost()
+                            .h(px(24.))
+                            .px_2()
+                            .text_xs()
+                            .label("恢复全部隐藏")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                let _ = this.action_sender.send(SidebarAction::RestoreAllHidden);
+                            })),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex_1()

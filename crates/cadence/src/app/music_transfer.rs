@@ -71,7 +71,14 @@ impl MusicTransfer {
         Ok(())
     }
 
-    fn upsert_snapshot(&mut self, snapshot: TransferPlaylist) -> Result<Value, ApiError> {
+    pub(super) fn state(&self) -> &MusicTransferState {
+        &self.state
+    }
+
+    pub(super) fn upsert_snapshot(
+        &mut self,
+        snapshot: TransferPlaylist,
+    ) -> Result<Value, ApiError> {
         let mut next = self.state.clone();
         let id = next.upsert_playlist(snapshot);
         self.commit(next)?;
@@ -82,7 +89,7 @@ impl MusicTransfer {
         Ok(playlist_summary_json(playlist))
     }
 
-    fn insert_preview_job(&mut self, job: TransferJob) -> Result<Value, ApiError> {
+    pub(super) fn insert_preview_job(&mut self, job: TransferJob) -> Result<Value, ApiError> {
         let mut next = self.state.clone();
         let id = next.insert_job(job);
         self.commit(next)?;
@@ -126,6 +133,35 @@ impl MusicTransfer {
             value["store_error"] = json!(error);
         }
         Ok(value)
+    }
+
+    fn complete_local_job(
+        &mut self,
+        job_id: &str,
+        operation: &crate::local_playlists::LocalOperation,
+        now: u64,
+    ) -> Result<Value, ApiError> {
+        let mut next = self.state.clone();
+        let job = next
+            .jobs
+            .iter_mut()
+            .find(|job| job.id == job_id)
+            .ok_or_else(|| ApiError::missing("迁移任务不存在"))?;
+        if job.status == TransferJobStatus::Completed {
+            return Ok(local_job_result_json(job, operation));
+        }
+        job.target_playlist_id = Some(operation.playlist_id.clone());
+        job.updated_at = now;
+        job.status = TransferJobStatus::Completed;
+        for track in &mut job.tracks {
+            if track.status != TransferTrackStatus::Skipped {
+                track.status = TransferTrackStatus::Written;
+                track.error = None;
+            }
+        }
+        let result = local_job_result_json(job, operation);
+        self.commit(next)?;
+        Ok(result)
     }
 
     /// 确认前校验任务状态、账号与来源快照；尚无经验证目标写入接口时明确拒绝。
@@ -189,6 +225,34 @@ pub(super) async fn execute_transfer(
             });
         }
         _ => {}
+    }
+
+    if let Command::TransferConfirm { job_id } = &command {
+        let local_target = cx.update(|cx| {
+            view.read(cx)
+                .music_transfer
+                .read(cx)
+                .state()
+                .job(job_id)
+                .is_some_and(|job| job.target.as_str() == crate::local_playlists::LOCAL_PLATFORM)
+        });
+        if local_target {
+            return confirm_local_job(job_id, view, cx).await;
+        }
+    }
+    if let Command::TransferPreview {
+        playlist_id,
+        target_platform,
+    } = &command
+        && target_platform == crate::local_playlists::LOCAL_PLATFORM
+    {
+        return preview_local_snapshot(
+            playlist_id,
+            view,
+            cx,
+            crate::local_playlists::unix_timestamp_secs(),
+        )
+        .await;
     }
 
     let (account_id, credential, client, pages) = cx.update(|cx| -> Result<_, ApiError> {
@@ -288,7 +352,166 @@ pub(super) async fn execute_transfer(
     }
 }
 
-async fn import_qq_snapshot(
+async fn preview_local_snapshot(
+    playlist_id: &str,
+    view: &Entity<CadenceView>,
+    cx: &mut AsyncApp,
+    now: u64,
+) -> ApiResult {
+    let (source_playlist, current_account) = cx.update(|cx| -> Result<_, ApiError> {
+        let transfer = view.read(cx).music_transfer.read(cx);
+        let playlist = transfer
+            .state()
+            .playlist(playlist_id)
+            .cloned()
+            .ok_or_else(|| ApiError::missing("迁移歌单快照不存在，请先导入"))?;
+        let current_account = view.read(cx).playback.read(cx).account.read(cx).id();
+        if playlist.account_id.is_some() && playlist.account_id != current_account {
+            return Err(ApiError::conflict("来源歌单快照属于其他 QQ 音乐账号"));
+        }
+        Ok((playlist, current_account))
+    })?;
+    let tracks = source_playlist
+        .tracks
+        .iter()
+        .map(|source| {
+            let candidate = crate::music_transfer::TransferCandidate {
+                track: source.clone(),
+                score: 1.0,
+                exact_id: true,
+                reasons: vec!["导入本地歌单保留原始曲目信息，不下载音频".to_owned()],
+            };
+            TransferTrackResult {
+                source: source.reference.clone(),
+                source_title: source.title.clone(),
+                source_artists: source.artists.clone(),
+                source_album: source.album.clone(),
+                source_duration_seconds: source.duration_seconds,
+                candidates: vec![candidate],
+                selection: Some(source.reference.clone()),
+                status: TransferTrackStatus::Matched,
+                error: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let job = TransferJob {
+        id: String::new(),
+        source_playlist_id: playlist_id.to_owned(),
+        source_imported_at: source_playlist.imported_at,
+        account_id: source_playlist.account_id.or(current_account),
+        source: source_playlist.source.clone(),
+        target: PlatformId::new(crate::local_playlists::LOCAL_PLATFORM),
+        status: TransferJobStatus::AwaitingConfirmation,
+        target_playlist_id: None,
+        new_playlist_title: None,
+        created_at: now,
+        updated_at: now,
+        tracks,
+    };
+    cx.update(|cx| {
+        view.read(cx)
+            .music_transfer
+            .clone()
+            .update(cx, |transfer, cx| {
+                let result = transfer.insert_preview_job(job);
+                cx.notify();
+                result
+            })
+    })
+}
+
+async fn confirm_local_job(
+    job_id: &str,
+    view: &Entity<CadenceView>,
+    cx: &mut AsyncApp,
+) -> ApiResult {
+    let (job, playlist, current_account, local) = cx.update(|cx| -> Result<_, ApiError> {
+        let transfer = view.read(cx).music_transfer.read(cx);
+        let job = transfer
+            .state()
+            .job(job_id)
+            .cloned()
+            .ok_or_else(|| ApiError::missing("迁移任务不存在"))?;
+        let playlist = transfer
+            .state()
+            .playlist(&job.source_playlist_id)
+            .cloned()
+            .ok_or_else(|| ApiError::conflict("来源歌单快照不存在，请重新导入并预览"))?;
+        let current_account = view.read(cx).playback.read(cx).account.read(cx).id();
+        let local = view.read(cx).browser.read(cx).local_playlists.clone();
+        Ok((job, playlist, current_account, local))
+    })?;
+    if job.target.as_str() != crate::local_playlists::LOCAL_PLATFORM {
+        return Err(ApiError::conflict("迁移任务目标不是本地歌单"));
+    }
+    if job.source != playlist.source
+        || (job.source_imported_at != 0 && playlist.imported_at != job.source_imported_at)
+    {
+        return Err(ApiError::conflict(
+            "来源歌单快照已更新，请重新生成迁移预览后再确认",
+        ));
+    }
+    if job.account_id.is_some() && job.account_id != current_account {
+        return Err(ApiError::conflict("QQ 音乐账号已切换，无法继续该迁移任务"));
+    }
+    if playlist.account_id.is_some() && playlist.account_id != current_account {
+        return Err(ApiError::conflict(
+            "来源歌单快照属于其他 QQ 音乐账号，无法继续该迁移任务",
+        ));
+    }
+    if job.status == TransferJobStatus::Completed {
+        let operation = cx.update(|cx| local.read(cx).state.operations.get(&job.id).cloned());
+        let Some(operation) = operation else {
+            return Err(ApiError::conflict("任务已完成，但找不到本地写入结果"));
+        };
+        let mut detail = job_detail_json(&job);
+        detail["local_playlist_id"] = json!(operation.playlist_id);
+        detail["added"] = json!(operation.added);
+        detail["duplicates"] = json!(operation.duplicates);
+        return Ok(detail);
+    }
+    if job.status != TransferJobStatus::AwaitingConfirmation {
+        return Err(ApiError::conflict(format!(
+            "迁移任务当前状态为“{}”，不能确认写入",
+            job.status.label()
+        )));
+    }
+    let now = crate::local_playlists::unix_timestamp_secs();
+    let operation = cx.update(|cx| {
+        local.update(cx, |store, cx| -> Result<_, ApiError> {
+            if let Some(target_id) = &job.target_playlist_id
+                && store.local_playlist(target_id).is_none()
+            {
+                return Err(ApiError::conflict(
+                    "目标本地歌单不存在，请重新预览并选择目标",
+                ));
+            }
+            let operation = store
+                .import_transfer_snapshot(
+                    &playlist,
+                    job.target_playlist_id.as_deref(),
+                    job.new_playlist_title.as_deref(),
+                    now,
+                    Some(&job.id),
+                )
+                .map_err(|error| ApiError::unavailable(format!("写入本地歌单失败：{error:#}")))?;
+            cx.notify();
+            Ok(operation)
+        })
+    })?;
+    cx.update(|cx| {
+        view.read(cx)
+            .music_transfer
+            .clone()
+            .update(cx, |transfer, cx| {
+                let result = transfer.complete_local_job(job_id, &operation, now);
+                cx.notify();
+                result
+            })
+    })
+}
+
+pub(super) async fn import_qq_snapshot(
     client: &ProtocolClient,
     credential: &CredentialSession,
     pages: SingleFlight<PlaylistPageKey, PlaylistPage>,
@@ -423,6 +646,8 @@ async fn preview_transfer_playlist(
         account_id: Some(account_id),
         source: source_playlist.source.clone(),
         target,
+        target_playlist_id: None,
+        new_playlist_title: None,
         status,
         created_at: now,
         updated_at: now,
@@ -504,11 +729,22 @@ fn transfer_track_from_qq(track: Track) -> TransferTrack {
     }
 }
 
-fn encode_playlist_id(id: &UserPlaylistId) -> String {
+pub(super) fn encode_playlist_id(id: &UserPlaylistId) -> String {
     base64::Engine::encode(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD,
         serde_json::to_vec(id).expect("serializable playlist ID"),
     )
+}
+
+fn local_job_result_json(
+    job: &TransferJob,
+    operation: &crate::local_playlists::LocalOperation,
+) -> Value {
+    let mut value = job_detail_json(job);
+    value["local_playlist_id"] = json!(operation.playlist_id);
+    value["added"] = json!(operation.added);
+    value["duplicates"] = json!(operation.duplicates);
+    value
 }
 
 fn playlist_ref_json(reference: &PlatformPlaylistRef) -> Value {
@@ -672,6 +908,8 @@ mod tests {
                 playlist_id: "encoded-liked".to_owned(),
             },
             target: PlatformId::qq(),
+            target_playlist_id: None,
+            new_playlist_title: None,
             status,
             created_at: 120,
             updated_at: 120,
@@ -728,7 +966,18 @@ mod tests {
         let value = transfer.capabilities_json();
         assert_eq!(value["platforms"][0]["platform_id"], "qq");
         assert_eq!(value["platforms"][0]["write_playlists"], false);
-        assert_eq!(value["executable_targets"].as_array().unwrap().len(), 0);
+        let targets = value["executable_targets"].as_array().unwrap();
+        assert!(targets.iter().any(|target| {
+            target["source_platform"] == "qq" && target["target_platform"] == "local"
+        }));
+        assert!(targets.iter().any(|target| {
+            target["source_platform"] == "local" && target["target_platform"] == "local"
+        }));
+        assert!(
+            !targets
+                .iter()
+                .any(|target| target["target_platform"] == "qq")
+        );
         assert_eq!(MUSIC_TRANSFER_FORMAT_VERSION, 1);
         Ok(())
     }

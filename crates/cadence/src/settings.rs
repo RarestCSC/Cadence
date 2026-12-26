@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
@@ -325,6 +326,49 @@ impl PersistedPlayback {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SearchMode {
+    #[default]
+    Auto,
+    QqOnly,
+    Aggregate,
+}
+
+impl SearchMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::QqOnly, Self::Aggregate];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::QqOnly => "仅 QQ 音乐",
+            Self::Aggregate => "聚合搜索",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Auto => "已登录时使用 QQ 音乐，未登录时聚合可用目录",
+            Self::QqOnly => "始终只查询 QQ 音乐（未登录时使用匿名接口）",
+            Self::Aggregate => "合并 QQ 音乐与已验证的目录来源",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct SidebarPlaylistLayout {
+    pub ordered_ids: Vec<String>,
+    pub hidden_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct SidebarPlaylistLayouts {
+    pub local: SidebarPlaylistLayout,
+    pub accounts: BTreeMap<u64, SidebarPlaylistLayout>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -365,6 +409,8 @@ pub struct AppSettings {
     pub current_playback: Option<PersistedPlayback>,
     pub window_size: Option<PersistedWindowSize>,
     pub sidebar_width: Option<u32>,
+    pub search_mode: SearchMode,
+    pub sidebar_playlist_layouts: SidebarPlaylistLayouts,
 }
 
 impl Default for AppSettings {
@@ -405,6 +451,8 @@ impl Default for AppSettings {
             current_playback: None,
             window_size: None,
             sidebar_width: None,
+            search_mode: SearchMode::default(),
+            sidebar_playlist_layouts: SidebarPlaylistLayouts::default(),
         }
     }
 }
@@ -460,6 +508,9 @@ impl AppSettings {
         self.navigation_history_limit = self
             .navigation_history_limit
             .clamp(1, MAX_NAVIGATION_HISTORY_LIMIT);
+        for script in &mut self.source_scripts {
+            script.ensure_identity();
+        }
         if self.current_playback.as_ref().is_some_and(|playback| {
             playback.track_mid.trim().is_empty()
                 || playback.queue_tracks.is_empty()
@@ -740,6 +791,9 @@ mod tests {
 
     fn track(mid: &str) -> Track {
         Track {
+            source_platform: String::new(),
+            source_label: String::new(),
+            alternatives: Vec::new(),
             song_id: None,
             song_type: 0,
             mid: mid.to_owned(),
@@ -918,6 +972,8 @@ mod tests {
             current_playback: None,
             window_size: None,
             sidebar_width: None,
+            search_mode: SearchMode::Auto,
+            sidebar_playlist_layouts: Default::default(),
         }
         .normalized();
         assert_eq!(settings.volume, 1.);
@@ -1020,12 +1076,16 @@ mod tests {
                 height: 900,
             }),
             sidebar_width: Some(296),
+            search_mode: SearchMode::QqOnly,
+            sidebar_playlist_layouts: Default::default(),
         };
 
         SettingsStore::save_to(&path, expected.clone()).expect("save settings");
         let restored = SettingsStore::load_from(&path).expect("load settings");
 
         assert_eq!(restored.client_guid, expected.client_guid);
+        assert_eq!(restored.search_mode, SearchMode::QqOnly);
+        assert_eq!(restored.sidebar_playlist_layouts, Default::default());
         assert_eq!(restored.volume, expected.volume);
         assert_eq!(restored.last_nonzero_volume, expected.last_nonzero_volume);
         assert_eq!(restored.color_theme_mode, expected.color_theme_mode);

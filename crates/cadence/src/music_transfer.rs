@@ -207,6 +207,10 @@ pub struct TransferJob {
     pub source: PlatformPlaylistRef,
     pub target: PlatformId,
     pub status: TransferJobStatus,
+    #[serde(default)]
+    pub target_playlist_id: Option<String>,
+    #[serde(default)]
+    pub new_playlist_title: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
     pub tracks: Vec<TransferTrackResult>,
@@ -256,18 +260,39 @@ pub struct TransferCapabilities {
 
 pub fn capabilities() -> TransferCapabilities {
     TransferCapabilities {
-        platforms: vec![PlatformCapabilities {
-            platform_id: PlatformId::qq(),
-            label: "QQ 音乐".to_owned(),
-            read_playlists: true,
-            read_catalog: true,
-            write_playlists: false,
-            write_note: Some(
-                "当前仅接入歌单、目录读取与单曲喜欢接口，尚未接入经验证的歌单创建或曲目写入接口"
-                    .to_owned(),
-            ),
-        }],
-        executable_targets: Vec::new(),
+        platforms: vec![
+            PlatformCapabilities {
+                platform_id: PlatformId::qq(),
+                label: "QQ 音乐".to_owned(),
+                read_playlists: true,
+                read_catalog: true,
+                write_playlists: false,
+                write_note: Some(
+                    "当前仅接入歌单、目录读取与单曲喜欢接口，尚未接入经验证的歌单创建或曲目写入接口"
+                        .to_owned(),
+                ),
+            },
+            PlatformCapabilities {
+                platform_id: PlatformId::new(crate::local_playlists::LOCAL_PLATFORM),
+                label: "本地歌单".to_owned(),
+                read_playlists: true,
+                read_catalog: false,
+                write_playlists: true,
+                write_note: Some(
+                    "写入本机 local-playlists.json；只保存曲目引用和目录信息，不下载音频".to_owned(),
+                ),
+            },
+        ],
+        executable_targets: vec![
+            TransferTarget {
+                source_platform: PlatformId::qq(),
+                target_platform: PlatformId::new(crate::local_playlists::LOCAL_PLATFORM),
+            },
+            TransferTarget {
+                source_platform: PlatformId::new(crate::local_playlists::LOCAL_PLATFORM),
+                target_platform: PlatformId::new(crate::local_playlists::LOCAL_PLATFORM),
+            },
+        ],
     }
 }
 
@@ -553,6 +578,8 @@ mod tests {
                 playlist_id: "source".to_owned(),
             },
             target: PlatformId::new(target),
+            target_playlist_id: None,
+            new_playlist_title: None,
             status: TransferJobStatus::AwaitingConfirmation,
             created_at: 100,
             updated_at: 100,
@@ -571,8 +598,20 @@ mod tests {
         assert!(qq.read_playlists);
         assert!(qq.read_catalog);
         assert!(!qq.write_playlists);
-        assert!(capabilities.executable_targets.is_empty());
+        assert!(capabilities.executable_targets.iter().any(|target| {
+            target.source_platform == PlatformId::qq() && target.target_platform.as_str() == "local"
+        }));
+        assert!(capabilities.executable_targets.iter().any(|target| {
+            target.source_platform.as_str() == "local" && target.target_platform.as_str() == "local"
+        }));
+        assert!(
+            !capabilities
+                .executable_targets
+                .iter()
+                .any(|target| target.target_platform == PlatformId::qq())
+        );
         assert!(!can_write_playlists(&PlatformId::qq()));
+        assert!(can_write_playlists(&PlatformId::new("local")));
     }
 
     #[test]

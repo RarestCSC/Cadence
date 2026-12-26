@@ -8,6 +8,7 @@ mod icons;
 #[cfg(target_os = "linux")]
 mod inhibit;
 mod library;
+mod local_playlists;
 mod lyrics_cache;
 #[cfg(target_os = "linux")]
 mod mpris;
