@@ -508,6 +508,7 @@ impl CadenceView {
     pub(super) fn handle_account_event(&mut self, event: &AccountEvent, cx: &mut Context<Self>) {
         match event {
             AccountEvent::SignedIn => {
+                self.login_panel_open = false;
                 self.browser.update(cx, |browser, cx| {
                     browser.main_content = MainContent::Home;
                     browser.load_home(cx);
@@ -529,6 +530,27 @@ impl CadenceView {
             }
             AccountEvent::Error(message) => self.notify_error(message.clone(), cx),
         }
+    }
+
+    pub(super) fn open_login(&mut self, cx: &mut Context<Self>) {
+        if self.account.read(cx).state == AccountState::SignedIn {
+            return;
+        }
+        self.login_panel_open = true;
+        self.account_menu_open = false;
+        self.quality_menu_open = false;
+        self.account
+            .update(cx, |account, cx| account.start_login(cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_login(&mut self, cx: &mut Context<Self>) {
+        self.login_panel_open = false;
+        if self.account.read(cx).state != AccountState::SignedIn {
+            self.account
+                .update(cx, |account, cx| account.enter_guest(cx));
+        }
+        cx.notify();
     }
 
     pub(super) fn logout(&mut self, cx: &mut Context<Self>) {
@@ -554,6 +576,7 @@ impl CadenceView {
     }
 
     fn clear_account_session(&mut self, cx: &mut Context<Self>) {
+        self.login_panel_open = false;
         if self.mini_mode {
             self.restore_normal_from_account(cx);
         }
@@ -845,13 +868,19 @@ impl CadenceView {
                     div()
                         .id("login-qr")
                         .flex_shrink_0()
-                        .when(account.state == AccountState::SignedOut, |this| {
-                            this.cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.account
-                                        .update(cx, |account, cx| account.start_login(cx));
-                                }))
-                        })
+                        .when(
+                            !matches!(
+                                account.state,
+                                AccountState::Restoring | AccountState::SigningIn
+                            ),
+                            |this| {
+                                this.cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.account
+                                            .update(cx, |account, cx| account.start_login(cx));
+                                    }))
+                            },
+                        )
                         .child(qr),
                 )
                 .child(
@@ -905,93 +934,107 @@ impl CadenceView {
         .into_iter()
         .filter(|(_, _, method)| *method != account.login_method);
         v_flex()
-            .size_full()
-            .rounded(px(super::WINDOW_CORNER_RADIUS))
+            .w(px(440.))
+            .max_w_full()
             .image_cache(self.image_cache.clone())
             .font(self.preferences.read(cx).fonts.ui.clone())
-            .items_center()
-            .justify_center()
-            .bg(theme.background)
+            .gap_2()
+            .p_4()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
             .text_color(theme.foreground)
+            .shadow_lg()
+            .occlude()
             .child(
-                v_flex()
-                    .w(px(400.))
+                h_flex()
+                    .w_full()
                     .items_center()
-                    .gap_5()
-                    .p_7()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.group_box)
-                    .shadow_lg()
-                    .child(
-                        v_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(cadence_brand().h(px(40.)))
-                            .child(div().mt_2().text_2xl().font_bold().child("登录 Cadence"))
-                            .child(
-                                div()
-                                    .text_base()
-                                    .text_color(theme.foreground.opacity(0.8))
-                                    .child(match account.login_method {
-                                        LoginMethod::MusicApp => "使用 QQ 音乐登录",
-                                        LoginMethod::Qq => "使用 QQ 登录",
-                                        LoginMethod::Wechat => "使用微信登录",
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(288.))
-                            .flex_shrink_0()
-                            .child(login_content),
-                    )
+                    .justify_between()
                     .child(
                         h_flex()
-                            .w_full()
-                            .justify_center()
                             .gap_2()
-                            .pt_3()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .children(alternatives.enumerate().flat_map(
-                                |(index, (id, label, method))| {
-                                    let button = Button::new(id)
-                                        .label(label)
-                                        .ghost()
-                                        .small()
-                                        .disabled(account.state == AccountState::Restoring)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.account.update(cx, |account, cx| {
-                                                account.select_login_method(method, cx)
-                                            });
-                                        }))
-                                        .into_any_element();
-                                    (index > 0)
-                                        .then(|| {
-                                            div()
-                                                .text_color(theme.muted_foreground)
-                                                .child("·")
-                                                .into_any_element()
-                                        })
-                                        .into_iter()
-                                        .chain(std::iter::once(button))
-                                },
-                            )),
+                            .items_center()
+                            .child(cadence_brand().h(px(26.)))
+                            .child(div().text_lg().font_semibold().child("登录 Cadence")),
                     )
                     .child(
-                        Button::new("guest-mode")
-                            .label("以游客模式继续")
+                        Button::new("close-login")
                             .ghost()
-                            .w_full()
-                            .h(px(36.))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.account
-                                    .update(cx, |account, cx| account.enter_guest(cx));
-                            })),
+                            .rounded(px(999.))
+                            .size(px(32.))
+                            .p_0()
+                            .tooltip("关闭")
+                            .child(media_icon_hsla(
+                                MediaIcon::WindowClose,
+                                theme.muted_foreground,
+                                px(16.),
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_login(cx))),
                     ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_sm()
+                    .text_center()
+                    .text_color(theme.muted_foreground)
+                    .child(match account.login_method {
+                        LoginMethod::MusicApp => "使用 QQ 音乐登录",
+                        LoginMethod::Qq => "使用 QQ 登录",
+                        LoginMethod::Wechat => "使用微信登录",
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(300.))
+                    .flex_shrink_0()
+                    .child(login_content),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .children(
+                        alternatives
+                            .enumerate()
+                            .flat_map(|(index, (id, label, method))| {
+                                let button = Button::new(id)
+                                    .label(label)
+                                    .ghost()
+                                    .small()
+                                    .disabled(account.state == AccountState::Restoring)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.account.update(cx, |account, cx| {
+                                            account.select_login_method(method, cx)
+                                        });
+                                    }))
+                                    .into_any_element();
+                                (index > 0)
+                                    .then(|| {
+                                        div()
+                                            .text_color(theme.muted_foreground)
+                                            .child("·")
+                                            .into_any_element()
+                                    })
+                                    .into_iter()
+                                    .chain(std::iter::once(button))
+                            }),
+                    ),
+            )
+            .child(
+                Button::new("guest-mode")
+                    .label("暂不登录，继续游客模式")
+                    .ghost()
+                    .w_full()
+                    .h(px(34.))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_login(cx))),
             )
             .into_any_element()
     }

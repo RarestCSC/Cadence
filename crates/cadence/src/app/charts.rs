@@ -49,8 +49,7 @@ impl BrowserView {
 
     pub(super) fn show_charts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.account.read(cx).id().is_none() {
-            self.notify_error("请先登录 QQ 音乐", cx);
-            cx.notify();
+            self.open_login(cx);
             return;
         }
         let target = NavigationPage::Charts {

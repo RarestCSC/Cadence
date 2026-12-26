@@ -43,7 +43,7 @@ use gpui_component::{
 };
 
 use self::{
-    account::{Account, AccountEvent, AccountState},
+    account::{Account, AccountEvent},
     browser::{BrowserEvent, BrowserView},
     lyrics_loading::LyricsCache,
     lyrics_view::{
@@ -180,6 +180,7 @@ fn unix_timestamp_secs() -> u64 {
 pub struct CadenceView {
     account: Entity<Account>,
     account_menu_open: bool,
+    login_panel_open: bool,
     browser: Entity<BrowserView>,
 
     settings_page: Entity<SettingsPage>,
@@ -331,6 +332,7 @@ impl CadenceView {
         let mut view = Self {
             account,
             account_menu_open: false,
+            login_panel_open: false,
             browser,
             settings_page,
             progress,
@@ -424,6 +426,7 @@ impl CadenceView {
                             this.quality_menu_open = false;
                         }
                         BrowserEvent::CloseAccountMenu => this.account_menu_open = false,
+                        BrowserEvent::OpenLogin => this.open_login(cx),
                         BrowserEvent::Logout => this.logout(cx),
                         BrowserEvent::ToggleMiniMode => {
                             this.set_mini_mode(!this.mini_mode, window, cx)
@@ -1098,16 +1101,11 @@ impl CadenceView {
             return;
         }
         if enabled {
-            if !matches!(
-                self.account.read(cx).state,
-                AccountState::SignedIn | AccountState::Guest
-            ) {
-                return;
-            }
             if !window_is_floating(window) {
                 self.notify_error("请先恢复普通窗口", cx);
                 return;
             }
+            self.close_login(cx);
             if self.cover_backdrop_expanded {
                 self.set_cover_backdrop_expanded(false, window, cx);
             }
@@ -1757,6 +1755,22 @@ impl CadenceView {
                     .with_priority(5),
                 )
             })
+            .when(self.login_panel_open, |this| {
+                this.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(PLAYER_BAR_HEIGHT + 10.))
+                            .flex()
+                            .justify_center()
+                            .px_4()
+                            .child(self.render_login(window, cx)),
+                    )
+                    .with_priority(15),
+                )
+            })
             .when(client_decorations, |this| {
                 this.child(deferred(self.render_window_controls(window, cx)).with_priority(20))
             })
@@ -1788,29 +1802,12 @@ impl Render for CadenceView {
             .left(px(-42.))
             .size_full()
             .child(self.notifications.clone());
-        let content = if matches!(
-            self.account.read(cx).state,
-            AccountState::SignedIn | AccountState::Guest
-        ) {
-            div()
-                .relative()
-                .size_full()
-                .child(self.render_main(expansion_progress, window, cx))
-                .child(notification_layer)
-                .into_any_element()
-        } else {
-            let client_decorations =
-                matches!(window.window_decorations(), Decorations::Client { .. });
-            div()
-                .relative()
-                .size_full()
-                .child(self.render_login(window, cx))
-                .child(notification_layer)
-                .when(client_decorations, |this| {
-                    this.child(deferred(self.render_window_controls(window, cx)).with_priority(20))
-                })
-                .into_any_element()
-        };
+        let content = div()
+            .relative()
+            .size_full()
+            .child(self.render_main(expansion_progress, window, cx))
+            .child(notification_layer)
+            .into_any_element();
         div()
             .relative()
             .size_full()
@@ -1818,11 +1815,7 @@ impl Render for CadenceView {
             .child(self.render_background(cx))
             .child(content)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let signed_in = matches!(
-                    this.account.read(cx).state,
-                    AccountState::SignedIn | AccountState::Guest
-                );
-                if handle_root_key_down(event, this.mini_mode, signed_in, window, cx) {
+                if handle_root_key_down(event, this.mini_mode, true, window, cx) {
                     this.handle_player_action(&PlayerAction::TogglePlayback, window, cx);
                 }
             }))

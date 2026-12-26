@@ -255,8 +255,7 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) {
         let Some(credential) = self.account.read(cx).credential.clone() else {
-            self.notify_error("请先登录 QQ 音乐", cx);
-            cx.notify();
+            self.open_login(cx);
             return;
         };
         let Some(client) = self.protocol_client.clone() else {

@@ -43,6 +43,7 @@ use crate::{
 pub(super) enum BrowserEvent {
     ToggleAccountMenu,
     CloseAccountMenu,
+    OpenLogin,
     ToggleMiniMode,
     Logout,
     Error(String),
@@ -348,6 +349,7 @@ impl BrowserView {
                     NavigationAction::Home => this.show_home(window, cx),
                     NavigationAction::Settings => this.show_settings(window, cx),
                     NavigationAction::SubmitSearch => this.submit_search(window, cx),
+                    NavigationAction::Login => cx.emit(BrowserEvent::OpenLogin),
                     NavigationAction::ToggleAccount => cx.emit(BrowserEvent::ToggleAccountMenu),
                     NavigationAction::ToggleMiniMode => cx.emit(BrowserEvent::ToggleMiniMode),
                     NavigationAction::Logout => cx.emit(BrowserEvent::Logout),
@@ -359,6 +361,10 @@ impl BrowserView {
 
     pub(super) fn notify_error(&self, message: impl Into<String>, cx: &mut Context<Self>) {
         cx.emit(BrowserEvent::Error(message.into()));
+    }
+
+    pub(super) fn open_login(&self, cx: &mut Context<Self>) {
+        cx.emit(BrowserEvent::OpenLogin);
     }
 
     fn listen_for_load_more(

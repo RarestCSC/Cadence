@@ -428,9 +428,7 @@ impl BrowserView {
                                                     .outline()
                                                     .label("登录 QQ 音乐")
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.account.update(cx, |account, cx| {
-                                                            account.start_login(cx)
-                                                        });
+                                                        this.open_login(cx)
                                                     })),
                                             ),
                                     )

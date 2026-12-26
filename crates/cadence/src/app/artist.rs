@@ -54,8 +54,7 @@ impl BrowserView {
         cx: &mut Context<Self>,
     ) {
         if self.account.read(cx).id().is_none() {
-            self.notify_error("请先登录 QQ 音乐", cx);
-            cx.notify();
+            self.open_login(cx);
             return;
         }
         let resource = self

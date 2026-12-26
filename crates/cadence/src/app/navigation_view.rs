@@ -35,6 +35,7 @@ pub(super) enum NavigationAction {
     Home,
     Settings,
     SubmitSearch,
+    Login,
     ToggleAccount,
     ToggleMiniMode,
     Logout,
@@ -102,6 +103,11 @@ impl NavigationView {
             avatar = avatar.src(cached_image_source(url, px(38.), scale_factor));
         }
 
+        let avatar_tooltip = if signed_in {
+            name.clone()
+        } else {
+            "登录 QQ 音乐".to_owned()
+        };
         div()
             .relative()
             .child(
@@ -110,9 +116,13 @@ impl NavigationView {
                     .rounded(px(999.))
                     .size(px(44.))
                     .p_0()
-                    .tooltip(name.clone())
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(NavigationAction::ToggleAccount);
+                    .tooltip(avatar_tooltip)
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(if signed_in {
+                            NavigationAction::ToggleAccount
+                        } else {
+                            NavigationAction::Login
+                        });
                     }))
                     .child(avatar),
             )
@@ -158,10 +168,8 @@ impl NavigationView {
                                                 .outline()
                                                 .w_full()
                                                 .h(px(44.))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.account.update(cx, |account, cx| {
-                                                        account.start_login(cx)
-                                                    });
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(NavigationAction::Login);
                                                 })),
                                         )
                                     }),
@@ -482,6 +490,7 @@ impl Render for SidebarView {
             .child(
                 h_flex().h(px(60.)).px_5().justify_between().child(
                     h_flex()
+                        .items_center()
                         .gap_3()
                         .child(
                             div()
@@ -496,17 +505,7 @@ impl Render for SidebarView {
                                     px(20.),
                                 )),
                         )
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(div().font_semibold().child("音乐库"))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("你的 QQ 音乐歌单"),
-                                ),
-                        ),
+                        .child(div().font_semibold().child("音乐库")),
                 ),
             )
             .child(
