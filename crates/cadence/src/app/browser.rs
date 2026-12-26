@@ -43,6 +43,7 @@ use crate::{
 pub(super) enum BrowserEvent {
     ToggleAccountMenu,
     CloseAccountMenu,
+    ToggleMiniMode,
     Logout,
     Error(String),
 }
@@ -348,6 +349,7 @@ impl BrowserView {
                     NavigationAction::Settings => this.show_settings(window, cx),
                     NavigationAction::SubmitSearch => this.submit_search(window, cx),
                     NavigationAction::ToggleAccount => cx.emit(BrowserEvent::ToggleAccountMenu),
+                    NavigationAction::ToggleMiniMode => cx.emit(BrowserEvent::ToggleMiniMode),
                     NavigationAction::Logout => cx.emit(BrowserEvent::Logout),
                 },
             ),

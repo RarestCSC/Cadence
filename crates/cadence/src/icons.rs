@@ -35,6 +35,7 @@ pub enum MediaIcon {
     Album,
     Clock,
     Playlist,
+    Queue,
     Radar,
     Headphones,
     Play,
@@ -80,6 +81,7 @@ impl MediaIcon {
             Self::Playlist => {
                 r#"<path d="M4 6h10M4 10h10M4 14h7"/><path d="M17 5v10.5a2.5 2.5 0 1 1-2-2.45V7l5-1"/>"#
             }
+            Self::Queue => r#"<path d="M4 6h16M4 11h16M4 16h8"/><path d="m16 15 5 3-5 3Z"/>"#,
             Self::Radar => {
                 r#"<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1"/><path d="m12 12 6.4-6.4"/>"#
             }

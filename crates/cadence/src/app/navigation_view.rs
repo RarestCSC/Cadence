@@ -36,6 +36,7 @@ pub(super) enum NavigationAction {
     Settings,
     SubmitSearch,
     ToggleAccount,
+    ToggleMiniMode,
     Logout,
 }
 
@@ -281,6 +282,7 @@ impl Render for NavigationView {
                     ),
             );
         let account = self.render_account(scale_factor, cx);
+        let mini_mode_enabled = super::window_is_floating(window);
         div()
             .relative()
             .h(px(72.))
@@ -295,6 +297,27 @@ impl Render for NavigationView {
                             .gap_2()
                             .child(history_navigation.flex_shrink_0())
                             .child(navigation)
+                            .child(
+                                Button::new("mini-mode-toggle")
+                                    .ghost()
+                                    .rounded(px(999.))
+                                    .size(px(44.))
+                                    .p_0()
+                                    .tooltip(if mini_mode_enabled {
+                                        "迷你模式"
+                                    } else {
+                                        "请先恢复普通窗口"
+                                    })
+                                    .disabled(!mini_mode_enabled)
+                                    .child(media_icon_hsla(
+                                        MediaIcon::WindowRestore,
+                                        theme.secondary_foreground,
+                                        px(22.),
+                                    ))
+                                    .on_click(cx.listener(|_, _, _, cx| {
+                                        cx.emit(NavigationAction::ToggleMiniMode)
+                                    })),
+                            )
                             .child(
                                 Button::new("open-settings")
                                     .ghost()
@@ -335,6 +358,27 @@ impl Render for NavigationView {
                                 .top(px(17.))
                                 .right(px(24.))
                                 .gap_1()
+                                .child(
+                                    Button::new("mini-mode-toggle")
+                                        .ghost()
+                                        .rounded(px(999.))
+                                        .size(px(44.))
+                                        .p_0()
+                                        .tooltip(if mini_mode_enabled {
+                                            "迷你模式"
+                                        } else {
+                                            "请先恢复普通窗口"
+                                        })
+                                        .disabled(!mini_mode_enabled)
+                                        .child(media_icon_hsla(
+                                            MediaIcon::WindowRestore,
+                                            theme.secondary_foreground,
+                                            px(22.),
+                                        ))
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.emit(NavigationAction::ToggleMiniMode)
+                                        })),
+                                )
                                 .child(
                                     Button::new("open-settings")
                                         .ghost()

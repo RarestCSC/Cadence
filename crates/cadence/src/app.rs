@@ -75,12 +75,12 @@ const LIBRARY_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const PLAYER_BAR_HEIGHT: f32 = 84.;
 const WINDOW_CORNER_RADIUS: f32 = 12.;
 const MINI_WINDOW_WIDTH: f32 = 420.;
-const MINI_WINDOW_HEIGHT: f32 = 196.;
+const MINI_WINDOW_HEIGHT: f32 = 132.;
 const MINI_QUEUE_PANEL_HEIGHT: f32 = 176.;
 const MINI_QUEUE_GAP: f32 = 4.;
 const MINI_QUEUE_USEFUL_HEIGHT: f32 = 56.;
-const MINI_CSD_TOP_PADDING: f32 = 34.;
 const MINI_BOTTOM_PADDING: f32 = 8.;
+const MINI_VERTICAL_PADDING: f32 = MINI_BOTTOM_PADDING * 2.;
 const MINI_TRANSITION_TIMEOUT: Duration = Duration::from_millis(600);
 
 fn window_is_floating(window: &Window) -> bool {
@@ -92,15 +92,6 @@ fn window_is_floating(window: &Window) -> bool {
 fn size_matches(left: Size<Pixels>, right: Size<Pixels>) -> bool {
     (f32::from(left.width) - f32::from(right.width)).abs() <= 2.
         && (f32::from(left.height) - f32::from(right.height)).abs() <= 2.
-}
-
-fn mini_vertical_padding(window: &Window) -> f32 {
-    let top = if matches!(window.window_decorations(), Decorations::Client { .. }) {
-        MINI_CSD_TOP_PADDING
-    } else {
-        MINI_BOTTOM_PADDING
-    };
-    top + MINI_BOTTOM_PADDING
 }
 
 fn window_size_for_persistence(
@@ -321,18 +312,6 @@ impl CadenceView {
         });
         let subscriptions = vec![
             cx.observe(&browser, |_, _, cx| cx.notify()),
-            cx.subscribe(&browser, |this, _, event: &BrowserEvent, cx| {
-                match event {
-                    BrowserEvent::ToggleAccountMenu => {
-                        this.account_menu_open = !this.account_menu_open;
-                        this.quality_menu_open = false;
-                    }
-                    BrowserEvent::CloseAccountMenu => this.account_menu_open = false,
-                    BrowserEvent::Logout => this.logout(cx),
-                    BrowserEvent::Error(message) => this.notify_error(message.clone(), cx),
-                }
-                cx.notify();
-            }),
             cx.observe(&playback, |_, _, cx| cx.notify()),
             cx.observe(&lyrics, |_, _, cx| cx.notify()),
             cx.subscribe(&playback, |this, _, event: &PlaybackEvent, cx| {
@@ -435,6 +414,25 @@ impl CadenceView {
         self.settings_page
             .update(cx, |page, cx| page.attach_window(window, cx));
         self._window_subscriptions = vec![
+            cx.subscribe_in(
+                &self.browser,
+                window,
+                |this, _, event: &BrowserEvent, window, cx| {
+                    match event {
+                        BrowserEvent::ToggleAccountMenu => {
+                            this.account_menu_open = !this.account_menu_open;
+                            this.quality_menu_open = false;
+                        }
+                        BrowserEvent::CloseAccountMenu => this.account_menu_open = false,
+                        BrowserEvent::Logout => this.logout(cx),
+                        BrowserEvent::ToggleMiniMode => {
+                            this.set_mini_mode(!this.mini_mode, window, cx)
+                        }
+                        BrowserEvent::Error(message) => this.notify_error(message.clone(), cx),
+                    }
+                    cx.notify();
+                },
+            ),
             cx.subscribe_in(
                 &self.lyrics_view,
                 window,
@@ -1145,7 +1143,7 @@ impl CadenceView {
     }
 
     fn mini_queue_available_height(&self, window: &Window) -> Pixels {
-        let padding = px(mini_vertical_padding(window));
+        let padding = px(MINI_VERTICAL_PADDING);
         let inner = (window.viewport_size().height - padding).max(px(0.));
         let base_height = self
             .mini_collapsed_size
@@ -1246,12 +1244,7 @@ impl CadenceView {
     fn render_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let client_decorations = matches!(window.window_decorations(), Decorations::Client { .. });
-        let top_padding = if client_decorations {
-            MINI_CSD_TOP_PADDING
-        } else {
-            MINI_BOTTOM_PADDING
-        };
-        let vertical_padding = top_padding + MINI_BOTTOM_PADDING;
+        let vertical_padding = MINI_VERTICAL_PADDING;
         let inner_height = (window.viewport_size().height - px(vertical_padding)).max(px(0.));
         let collapsed_height = self
             .mini_collapsed_size
@@ -1450,7 +1443,7 @@ impl CadenceView {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .gap(px(4.))
+            .gap(px(2.))
             .child(
                 div()
                     .id("mini-lyric-active")
@@ -1692,7 +1685,7 @@ impl CadenceView {
             .font(self.preferences.read(cx).fonts.ui.clone())
             .bg(theme.background)
             .text_color(theme.foreground)
-            .pt(px(top_padding))
+            .pt(px(MINI_BOTTOM_PADDING))
             .px(px(12.))
             .pb(px(MINI_BOTTOM_PADDING))
             .child(
@@ -1700,7 +1693,7 @@ impl CadenceView {
                     .w_full()
                     .h(player_height)
                     .flex_shrink_0()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .child(top_row)
                     .child(lyrics_area)
                     .child(controls_row),
@@ -1710,10 +1703,7 @@ impl CadenceView {
         } else {
             root
         };
-        root.when(client_decorations, |this| {
-            this.child(deferred(self.render_window_controls(window, cx)).with_priority(20))
-        })
-        .into_any_element()
+        root.into_any_element()
     }
 
     fn render_main(

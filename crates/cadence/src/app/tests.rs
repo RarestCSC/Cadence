@@ -1411,7 +1411,7 @@ fn test_window_size_persistence_ignores_mini_and_unconfirmed_restore() {
     use super::window_size_for_persistence;
 
     let normal = gpui::size(px(1080.), px(680.));
-    let mini = gpui::size(px(420.), px(196.));
+    let mini = gpui::size(px(420.), px(132.));
 
     assert_eq!(window_size_for_persistence(true, None, true, mini), None);
     assert_eq!(

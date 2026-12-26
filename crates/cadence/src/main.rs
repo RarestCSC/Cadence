@@ -40,7 +40,7 @@ const MIN_WINDOW_WIDTH: f32 = 800.;
 const MIN_WINDOW_HEIGHT: f32 = 600.;
 // 迷你模式窗口可以缩小到普通窗口以下；普通窗口初始尺寸仍由上面的下限约束。
 const MINI_MIN_WINDOW_WIDTH: f32 = 340.;
-const MINI_MIN_WINDOW_HEIGHT: f32 = 170.;
+const MINI_MIN_WINDOW_HEIGHT: f32 = 112.;
 const INACTIVE_WINDOW_FRAME_INTERVAL: Duration = Duration::from_millis(40);
 
 fn initial_window_size(window_size: Option<PersistedWindowSize>, cx: &App) -> Size<Pixels> {

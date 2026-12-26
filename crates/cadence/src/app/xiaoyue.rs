@@ -418,6 +418,7 @@ fn queue_track(
     } else if queue.append_tracks([track], state.current_track).is_some() {
         queue.modified = true;
     }
+    state.queue_version = state.queue_version.wrapping_add(1);
     state.set_shuffle(state.shuffle);
     playback.persist_current_playback(cx);
     #[cfg(target_os = "linux")]
