@@ -1346,10 +1346,13 @@ impl CadenceView {
                 false,
             ),
         };
-        let title_text = track
-            .as_ref()
-            .map(|track| track.title.clone())
-            .unwrap_or_else(|| "Cadence".to_owned());
+        let title_text = match track.as_ref() {
+            Some(track) if !track.artists.trim().is_empty() => {
+                format!("{} - {}", track.title, track.artists)
+            }
+            Some(track) => track.title.clone(),
+            None => "Cadence".to_owned(),
+        };
         let palette = self.preferences.read(cx).color_theme.palette();
         let icon_foreground = palette.foreground;
         let icon_accent = palette.primary;
@@ -1404,35 +1407,27 @@ impl CadenceView {
                 this.set_mini_mode(false, window, cx);
             }));
 
-        let top_row = h_flex()
+        let title_strip = div()
+            .id("mini-title-strip")
+            .min_w_0()
             .w_full()
+            .h(px(30.))
+            .flex()
             .items_center()
-            .gap(px(6.))
+            .when(client_decorations, |this| {
+                this.on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.start_window_move();
+                })
+            })
             .child(
                 div()
-                    .id("mini-title-strip")
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(30.))
-                    .flex()
-                    .items_center()
-                    .when(client_decorations, |this| {
-                        this.on_mouse_down(MouseButton::Left, |_, window, _| {
-                            window.start_window_move();
-                        })
-                    })
-                    .child(
-                        div()
-                            .id("mini-track-title")
-                            .w_full()
-                            .truncate()
-                            .font_medium()
-                            .text_sm()
-                            .child(title_text),
-                    ),
-            )
-            .child(queue_button)
-            .child(exit_button);
+                    .id("mini-track-title")
+                    .w_full()
+                    .truncate()
+                    .font_medium()
+                    .text_sm()
+                    .child(title_text),
+            );
 
         let lyrics_area = v_flex()
             .flex_1()
@@ -1469,7 +1464,7 @@ impl CadenceView {
             });
 
         let controls_row = h_flex()
-            .w_full()
+            .flex_shrink_0()
             .items_center()
             .justify_center()
             .gap(px(16.))
@@ -1530,6 +1525,21 @@ impl CadenceView {
                     })),
             );
 
+        let top_row = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(6.))
+            .child(div().flex_1().min_w_0().child(title_strip))
+            .child(controls_row)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .justify_end()
+                    .gap(px(6.))
+                    .child(queue_button)
+                    .child(exit_button),
+            );
+
         let queue_panel = if self.mini_queue_expanded && queue_height > px(0.) {
             let body: AnyElement = if queue_len == 0 {
                 div()
@@ -1569,7 +1579,7 @@ impl CadenceView {
                                         .ghost()
                                         .rounded(px(6.))
                                         .w_full()
-                                        .h(px(28.))
+                                        .h(px(44.))
                                         .p_0()
                                         .px(px(8.))
                                         .when(selected, |this| this.bg(active_row_bg))
@@ -1601,22 +1611,28 @@ impl CadenceView {
                                                         }),
                                                 )
                                                 .child(
-                                                    div()
+                                                    v_flex()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .truncate()
-                                                        .text_sm()
-                                                        .text_color(foreground)
-                                                        .child(title),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .max_w(px(120.))
-                                                        .flex_shrink_0()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .text_color(muted)
-                                                        .child(artists),
+                                                        .gap(px(1.))
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .truncate()
+                                                                .text_sm()
+                                                                .text_color(foreground)
+                                                                .child(title),
+                                                        )
+                                                        .when(!artists.trim().is_empty(), |this| {
+                                                            this.child(
+                                                                div()
+                                                                    .w_full()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .text_color(muted)
+                                                                    .child(artists),
+                                                            )
+                                                        }),
                                                 ),
                                         )
                                         .on_click(move |_, _, cx| {
@@ -1693,11 +1709,19 @@ impl CadenceView {
                     .flex_shrink_0()
                     .gap(px(4.))
                     .child(top_row)
-                    .child(lyrics_area)
-                    .child(controls_row),
+                    .child(lyrics_area),
             );
         let root = if let Some(panel) = queue_panel {
-            root.gap(px(MINI_QUEUE_GAP)).child(panel)
+            root.child(
+                div()
+                    .w_full()
+                    .h(px(MINI_QUEUE_GAP))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(div().w_full().h(px(1.)).bg(theme.border)),
+            )
+            .child(panel)
         } else {
             root
         };
@@ -1780,6 +1804,9 @@ impl CadenceView {
 
 impl Render for CadenceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.focused(cx).is_none() {
+            self.root_focus.focus(window, cx);
+        }
         if (self.cover_backdrop_visible || self.mini_mode)
             && self.playback.read(cx).state.is_advancing()
         {

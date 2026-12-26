@@ -254,7 +254,9 @@ impl PlayerControlsView {
             .as_ref()
             .and_then(|mid| tracks.iter().position(|track| track.mid == *mid));
         let open_scroll = scroll.clone();
+        let popover_bg = cx.theme().popover;
         Popover::new("playback-queue")
+            .bg(popover_bg.alpha(0.96))
             .anchor(Anchor::BottomRight)
             .on_open_change(move |open, _, _| {
                 if *open && let Some(index) = current_index {
@@ -736,48 +738,60 @@ impl Render for PlayerControlsView {
                                     .on_click(
                                         cx.listener(|_, _, _, cx| cx.emit(PlayerAction::Repeat)),
                                     ),
-                            )
-                            .child(queue),
+                            ),
                     ),
             )
-            .when(!narrow, |bar| {
-                bar.child(
-                    h_flex()
-                        .w(if compact { px(220.) } else { px(300.) })
-                        .justify_end()
-                        .gap_2()
-                        .child(quality_selector)
-                        .child(
-                            Button::new("mute")
-                                .ghost()
-                                .rounded(px(999.))
-                                .size(px(44.))
-                                .p_0()
-                                .tooltip(if self.input.volume > 0. {
-                                    "静音"
-                                } else {
-                                    "取消静音"
-                                })
-                                .child(div().w(px(28.)).flex().justify_center().child(media_icon(
-                                    if self.input.volume > 0. {
-                                        MediaIcon::Volume
+            .child(
+                h_flex()
+                    .w(if narrow {
+                        px(44.)
+                    } else if compact {
+                        px(220.)
+                    } else {
+                        px(300.)
+                    })
+                    .flex_shrink_0()
+                    .justify_end()
+                    .gap_2()
+                    .when(!narrow, |group| {
+                        group
+                            .child(quality_selector)
+                            .child(
+                                Button::new("mute")
+                                    .ghost()
+                                    .rounded(px(999.))
+                                    .size(px(44.))
+                                    .p_0()
+                                    .tooltip(if self.input.volume > 0. {
+                                        "静音"
                                     } else {
-                                        MediaIcon::VolumeMuted
-                                    },
-                                    icon_foreground,
-                                    px(19.),
-                                )))
-                                .on_click(
-                                    cx.listener(|_, _, _, cx| cx.emit(PlayerAction::ToggleMute)),
-                                ),
-                        )
-                        .child(Slider::new(&self.volume_slider).w(if compact {
-                            px(82.)
-                        } else {
-                            px(118.)
-                        })),
-                )
-            });
+                                        "取消静音"
+                                    })
+                                    .child(div().w(px(28.)).flex().justify_center().child(
+                                        media_icon(
+                                            if self.input.volume > 0. {
+                                                MediaIcon::Volume
+                                            } else {
+                                                MediaIcon::VolumeMuted
+                                            },
+                                            icon_foreground,
+                                            px(19.),
+                                        ),
+                                    ))
+                                    .on_click(
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.emit(PlayerAction::ToggleMute)
+                                        }),
+                                    ),
+                            )
+                            .child(Slider::new(&self.volume_slider).w(if compact {
+                                px(82.)
+                            } else {
+                                px(118.)
+                            }))
+                    })
+                    .child(queue),
+            );
 
         content.into_any_element()
     }

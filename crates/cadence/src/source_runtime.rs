@@ -28,10 +28,10 @@ use url::{Host, Url};
 use crate::source::{Platform, PublicDns, SourceScript, is_local_name, is_public_ip};
 
 const TRACK_SOURCE: &str = "tx";
-const SCRIPT_TIMEOUT: Duration = Duration::from_secs(12);
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
 const SCRIPT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const SCRIPT_STACK_BYTES: usize = 512 * 1024;
-const MAX_CONCURRENT_REQUESTS: usize = 8;
+const MAX_CONCURRENT_REQUESTS: usize = 16;
 const MAX_REQUEST_URL_BYTES: usize = 8 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -371,8 +371,7 @@ fn parse_lx_request(raw_url: String, options: String) -> Result<LxHostRequest> {
             ensure!(
                 !matches!(
                     lower.as_str(),
-                    "cookie"
-                        | "set-cookie"
+                    "set-cookie"
                         | "authorization"
                         | "proxy-authorization"
                         | "host"
@@ -381,7 +380,7 @@ fn parse_lx_request(raw_url: String, options: String) -> Result<LxHostRequest> {
                         | "transfer-encoding"
                         | "upgrade"
                 ),
-                "禁止携带 Cookie、令牌或传输控制请求头"
+                "禁止携带令牌或传输控制请求头"
             );
             ensure!(name.len() <= 128, "请求头名称过长");
             let value = value_string(value);
