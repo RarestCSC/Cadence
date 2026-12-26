@@ -92,7 +92,7 @@ async fn execute(
                 .await
                 .map_err(|_| ApiError::unavailable("QQ 音乐请求已中断"))??;
             cx.update(|cx| {
-                if playback.read(cx).account.read(cx).id() != Some(account) {
+                if playback.read(cx).account.read(cx).id() != account {
                     return Err(ApiError::unavailable("QQ 音乐账号已切换，请重试"));
                 }
                 Ok(())
@@ -250,10 +250,7 @@ async fn execute(
     cx.update(|cx| Ok(status(view, cx)))
 }
 
-fn check_playback(playback: &Playback, cx: &App) -> Result<(), ApiError> {
-    if playback.account.read(cx).id().is_none() {
-        return Err(ApiError::unavailable("请先登录 QQ 音乐"));
-    }
+fn check_playback(playback: &Playback, _cx: &App) -> Result<(), ApiError> {
     if playback.state.audio.is_none() {
         return Err(ApiError::unavailable("没有可用的音频输出设备"));
     }
@@ -429,8 +426,8 @@ fn queue_track(
 }
 
 struct Library {
-    account: u64,
-    credential: CredentialSession,
+    account: Option<u64>,
+    credential: Option<CredentialSession>,
     client: ProtocolClient,
     pages: SingleFlight<PlaylistPageKey, PlaylistPage>,
 }
@@ -451,19 +448,20 @@ enum Resolved {
 impl Library {
     fn new(playback: &Playback, cx: &App) -> Result<Self, ApiError> {
         let account = playback.account.read(cx);
-        let (Some(id), Some(credential)) = (account.id(), account.credential.clone()) else {
-            return Err(ApiError::unavailable("请先登录 QQ 音乐"));
-        };
         let client = playback
             .protocol_client
             .clone()
             .ok_or_else(|| ApiError::unavailable("QQ 音乐客户端暂不可用"))?;
         Ok(Self {
-            account: id,
-            credential,
+            account: account.id(),
+            credential: account.credential.clone(),
             client,
             pages: playback.playlist_page_requests.clone(),
         })
+    }
+
+    fn login_required() -> ApiError {
+        ApiError::unavailable("未登录 QQ 音乐，无法读取用户歌单，请先登录")
     }
 
     async fn resolve(
@@ -550,13 +548,15 @@ impl Library {
     }
 
     async fn playlists(&self) -> Result<Vec<UserPlaylist>, ApiError> {
+        let credential = self.credential.as_ref().ok_or_else(Self::login_required)?;
         self.client
-            .user_playlists(&self.credential)
+            .user_playlists(credential)
             .await
             .map_err(|_| ApiError::upstream("无法加载 QQ 音乐歌单，请稍后重试"))
     }
 
     async fn playlist_tracks(&self, id: &str) -> Result<(UserPlaylist, Vec<Arc<Track>>), ApiError> {
+        let credential = self.credential.as_ref().ok_or_else(Self::login_required)?;
         let mut playlist = self
             .playlists()
             .await?
@@ -569,7 +569,7 @@ impl Library {
             let page = request_playlist_page(
                 self.pages.clone(),
                 self.client.clone(),
-                self.credential.clone(),
+                credential.clone(),
                 playlist.clone(),
                 offset,
                 false,
@@ -590,7 +590,7 @@ impl Library {
 
     async fn search(&self, query: &str, limit: u64) -> Result<Vec<Track>, ApiError> {
         self.client
-            .search_songs(&self.credential, query, 0, limit)
+            .search_songs(self.credential.as_ref(), query, 0, limit)
             .await
             .map(|page| page.items)
             .map_err(|_| ApiError::upstream("QQ 音乐搜索失败，请稍后重试"))
@@ -601,7 +601,7 @@ impl Library {
             return Ok(track);
         }
         self.client
-            .track_by_mid(&self.credential, id)
+            .track_by_mid(self.credential.as_ref(), id)
             .await
             .map_err(|_| {
                 ApiError::upstream("无法读取歌曲信息；歌曲可能已下架，或 QQ 音乐暂不可用")

@@ -59,7 +59,10 @@ impl BrowserView {
             return;
         }
         let Some(credential) = self.account.read(cx).credential.clone() else {
-            self.home.error = Some("请先登录 QQ 音乐".to_owned());
+            self.home.loading = false;
+            self.home.loaded = false;
+            self.home.playlists.clear();
+            self.home.error = None;
             cx.notify();
             return;
         };
@@ -407,6 +410,29 @@ impl BrowserView {
                                                     .color(theme.primary),
                                             )
                                             .child("正在加载主页推荐…"),
+                                    )
+                                })
+                                .when(self.account.read(cx).id().is_none(), |view| {
+                                    view.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("登录 QQ 音乐后可查看今日歌单"),
+                                            )
+                                            .child(
+                                                Button::new("home-login")
+                                                    .outline()
+                                                    .label("登录 QQ 音乐")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.account.update(cx, |account, cx| {
+                                                            account.start_login(cx)
+                                                        });
+                                                    })),
+                                            ),
                                     )
                                 })
                                 .when(self.home.error.is_some(), |view| {

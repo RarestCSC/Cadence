@@ -11,7 +11,7 @@ use super::library::{
 };
 use super::response::{find_array_recursively, integer_field, string_field};
 use super::{ProtocolClient, is_credential_rejection_code};
-use crate::account::CredentialError;
+use crate::account::{CredentialError, new_client_guid};
 use crate::{
     CredentialSession, SearchAlbum, SearchArtist, SearchPage, SearchResults, Track, UserPlaylist,
     UserPlaylistId,
@@ -43,7 +43,7 @@ fn get_search_id() -> String {
 impl ProtocolClient {
     pub async fn search(
         &self,
-        credential: &CredentialSession,
+        credential: Option<&CredentialSession>,
         query: &str,
         limit: u64,
     ) -> Result<SearchResults> {
@@ -67,21 +67,27 @@ impl ProtocolClient {
 
     pub async fn search_songs(
         &self,
-        credential: &CredentialSession,
+        credential: Option<&CredentialSession>,
         query: &str,
         offset: u64,
         limit: u64,
     ) -> Result<SearchPage<Track>> {
         let limit = limit.clamp(1, 50);
-        let data = self
-            .mobile_search_data(credential, query, offset, limit)
-            .await?;
-        parse_mobile_search_songs(&data, offset, limit).context("QQ 音乐单曲搜索结果格式发生了变化")
+        if let Some(credential) = credential {
+            let data = self
+                .mobile_search_data(credential, query, offset, limit)
+                .await?;
+            return parse_mobile_search_songs(&data, offset, limit)
+                .context("QQ 音乐单曲搜索结果格式发生了变化");
+        }
+        let data = self.search_data(None, query, 0, offset, limit).await?;
+        parse_search_page(&data, "song", offset, parse_track)
+            .context("QQ 音乐单曲搜索结果格式发生了变化")
     }
 
     pub async fn search_artists(
         &self,
-        credential: &CredentialSession,
+        credential: Option<&CredentialSession>,
         query: &str,
         offset: u64,
         limit: u64,
@@ -95,7 +101,7 @@ impl ProtocolClient {
 
     pub async fn search_albums(
         &self,
-        credential: &CredentialSession,
+        credential: Option<&CredentialSession>,
         query: &str,
         offset: u64,
         limit: u64,
@@ -109,7 +115,7 @@ impl ProtocolClient {
 
     pub async fn search_playlists(
         &self,
-        credential: &CredentialSession,
+        credential: Option<&CredentialSession>,
         query: &str,
         offset: u64,
         limit: u64,
@@ -150,7 +156,7 @@ impl ProtocolClient {
 
     async fn search_data(
         &self,
-        credential: &CredentialSession,
+        credential: Option<&CredentialSession>,
         query: &str,
         search_type: u8,
         offset: u64,
@@ -158,22 +164,36 @@ impl ProtocolClient {
     ) -> Result<Value> {
         let limit = limit.clamp(1, 50);
         let page = offset / limit + 1;
-        self.call(
-            "music.search.SearchCgiService",
-            "DoSearchForQQMusicDesktop",
-            json!({
-                "grp": 0,
-                "num_per_page": limit,
-                "page_num": page,
-                "query": query.trim(),
-                "search_type": search_type,
-                "searchid": get_search_id(),
-            }),
-            credential,
-            None,
-        )
-        .await
-        .with_context(|| format!("无法搜索 QQ 音乐中的“{}”", query.trim()))
+        let param = json!({
+            "grp": 0,
+            "num_per_page": limit,
+            "page_num": page,
+            "query": query.trim(),
+            "search_type": search_type,
+            "searchid": get_search_id(),
+        });
+        let request = match credential {
+            Some(credential) => {
+                self.call(
+                    "music.search.SearchCgiService",
+                    "DoSearchForQQMusicDesktop",
+                    param,
+                    credential,
+                    None,
+                )
+                .await
+            }
+            None => {
+                self.call_anonymous(
+                    "music.search.SearchCgiService",
+                    "DoSearchForQQMusicDesktop",
+                    param,
+                    &new_client_guid(),
+                )
+                .await
+            }
+        };
+        request.with_context(|| format!("无法搜索 QQ 音乐中的“{}”", query.trim()))
     }
 
     async fn mobile_search_data(

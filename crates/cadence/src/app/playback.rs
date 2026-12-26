@@ -434,7 +434,7 @@ enum PlaybackLoadEvent {
 async fn prepare_playback_stream(
     audio_cache: &AudioCache,
     client: &ProtocolClient,
-    credential: &CredentialSession,
+    credential: Option<&CredentialSession>,
     track: &Track,
     desired_quality: Quality,
     source_scripts: &[SourceScript],
@@ -470,6 +470,9 @@ async fn prepare_playback_stream(
             script_playback.available_qualities,
         ));
     }
+    let Some(credential) = credential else {
+        anyhow::bail!("未登录 QQ 音乐，且没有可用的已启用 LX 三方音源");
+    };
     // 旧地址可能已过期；复用失败后重新解析音源，再尝试当前可用的音质。
     let reused_stream = if let Some(options) = reused_options
         && let Some(option) = options
@@ -551,11 +554,7 @@ impl Playback {
         autoplay: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(credential) = self.account.read(cx).credential.clone() else {
-            self.notify_error("请先登录 QQ 音乐", cx);
-            cx.notify();
-            return;
-        };
+        let credential = self.account.read(cx).credential.clone();
         let Some(track) = self
             .state
             .queue
@@ -612,16 +611,19 @@ impl Playback {
             .track()
             .is_some_and(|current| current.mid == track.mid);
         let playback = cx.weak_entity();
-        self.lyrics.update(cx, |lyrics, cx| {
-            lyrics.ensure_track_lyrics(
-                client.clone(),
-                credential.clone(),
-                track.as_ref().clone(),
-                current_is_same_track,
-                playback,
-                cx,
-            );
-        });
+        if let Some(credential) = credential.clone() {
+            let client = client.clone();
+            self.lyrics.update(cx, |lyrics, cx| {
+                lyrics.ensure_track_lyrics(
+                    client,
+                    credential,
+                    track.as_ref().clone(),
+                    current_is_same_track,
+                    playback,
+                    cx,
+                );
+            });
+        }
         let generation = self.state.load.invalidate();
         let presentation = self.state.load.wait_for_presentation(Instant::now());
         self.state.current_track = Some(index);
@@ -657,7 +659,7 @@ impl Playback {
                 let (stream, location, available_qualities) = prepare_playback_stream(
                     &audio_cache,
                     &client,
-                    &credential,
+                    credential.as_ref(),
                     &track,
                     desired_quality,
                     &source_scripts,

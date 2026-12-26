@@ -298,6 +298,11 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.account.read(cx).id().is_none() {
+            self.notify_error("请先登录 QQ 音乐", cx);
+            cx.notify();
+            return;
+        }
         let force_refresh = playlist.id == UserPlaylistId::Daily;
         let resource = self.page_resource_cache.playlist(
             self.account.read(cx).id().unwrap_or(0),
@@ -370,6 +375,11 @@ impl BrowserView {
         resource: Option<SharedPlaylistResource>,
         cx: &mut Context<Self>,
     ) {
+        if self.account.read(cx).id().is_none() {
+            self.notify_error("请先登录 QQ 音乐", cx);
+            cx.notify();
+            return;
+        }
         self.main_content = MainContent::Playlist;
         self.search.resource = None;
         self.artist.resource = None;
@@ -643,6 +653,11 @@ impl BrowserView {
     }
 
     pub(super) fn toggle_current_track_liked(&mut self, cx: &mut Context<Self>) {
+        if self.account.read(cx).id().is_none() {
+            self.notify_error("请先登录 QQ 音乐", cx);
+            cx.notify();
+            return;
+        }
         let Some(track) = self.playback.read(cx).state.track().cloned() else {
             return;
         };
@@ -667,9 +682,13 @@ impl BrowserView {
             return;
         }
         let Some(credential) = self.account.read(cx).credential.clone() else {
+            self.notify_error("请先登录 QQ 音乐", cx);
+            cx.notify();
             return;
         };
         let Some(account_id) = credential.snapshot().map(|credential| credential.music_id) else {
+            self.notify_error("请先登录 QQ 音乐", cx);
+            cx.notify();
             return;
         };
         let Some(client) = self.protocol_client.clone() else {

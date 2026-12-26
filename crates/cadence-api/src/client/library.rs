@@ -10,7 +10,7 @@ use super::response::{
     bool_field, bool_value, find_array_recursively, find_object_recursively, find_string_in_object,
     find_string_recursively, integer_array_field, integer_field, string_field,
 };
-use crate::account::is_credential_rejected;
+use crate::account::{is_credential_rejected, new_client_guid};
 use crate::signing::hash33;
 use crate::{
     CredentialSession, PlaylistPage, QqCredential, RadarTrackPage, SearchArtist, SearchPage, Track,
@@ -22,20 +22,32 @@ const PROFILE_URL: &str = "https://c6.y.qq.com/rsc/fcgi-bin/fcg_get_profile_home
 impl ProtocolClient {
     pub async fn track_by_mid(
         &self,
-        credential: &CredentialSession,
+        credential: Option<&CredentialSession>,
         mid: &str,
     ) -> Result<Option<Track>> {
-        let current = credential.ensure_fresh().await?;
-        let data = self
-            .call_with_session(
-                "music.pf_song_detail_svr",
-                "get_song_detail_yqq",
-                json!({ "song_mid": mid }),
-                credential,
-                &current,
-                None,
-            )
-            .await?;
+        let data = match credential {
+            Some(credential) => {
+                let current = credential.ensure_fresh().await?;
+                self.call_with_session(
+                    "music.pf_song_detail_svr",
+                    "get_song_detail_yqq",
+                    json!({ "song_mid": mid }),
+                    credential,
+                    &current,
+                    None,
+                )
+                .await?
+            }
+            None => {
+                self.call_anonymous(
+                    "music.pf_song_detail_svr",
+                    "get_song_detail_yqq",
+                    json!({ "song_mid": mid }),
+                    &new_client_guid(),
+                )
+                .await?
+            }
+        };
         let Some(info) = data.get("track_info").filter(|value| !value.is_null()) else {
             return Ok(None);
         };

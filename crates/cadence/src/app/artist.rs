@@ -53,6 +53,11 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.account.read(cx).id().is_none() {
+            self.notify_error("请先登录 QQ 音乐", cx);
+            cx.notify();
+            return;
+        }
         let resource = self
             .page_resource_cache
             .artist(self.account.read(cx).id().unwrap_or(0), &artist.mid);

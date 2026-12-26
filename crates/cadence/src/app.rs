@@ -1100,7 +1100,10 @@ impl CadenceView {
             return;
         }
         if enabled {
-            if self.account.read(cx).state != AccountState::SignedIn {
+            if !matches!(
+                self.account.read(cx).state,
+                AccountState::SignedIn | AccountState::Guest
+            ) {
                 return;
             }
             if !window_is_floating(window) {
@@ -1795,7 +1798,10 @@ impl Render for CadenceView {
             .left(px(-42.))
             .size_full()
             .child(self.notifications.clone());
-        let content = if self.account.read(cx).state == AccountState::SignedIn {
+        let content = if matches!(
+            self.account.read(cx).state,
+            AccountState::SignedIn | AccountState::Guest
+        ) {
             div()
                 .relative()
                 .size_full()
@@ -1822,7 +1828,10 @@ impl Render for CadenceView {
             .child(self.render_background(cx))
             .child(content)
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let signed_in = this.account.read(cx).state == AccountState::SignedIn;
+                let signed_in = matches!(
+                    this.account.read(cx).state,
+                    AccountState::SignedIn | AccountState::Guest
+                );
                 if handle_root_key_down(event, this.mini_mode, signed_in, window, cx) {
                     this.handle_player_action(&PlayerAction::TogglePlayback, window, cx);
                 }

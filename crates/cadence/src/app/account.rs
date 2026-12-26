@@ -31,6 +31,7 @@ pub(super) enum AccountState {
     SignedOut,
     SigningIn,
     SignedIn,
+    Guest,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,19 +175,32 @@ impl Account {
                     cx.notify();
                 }
                 Ok(None) => {
-                    this.state = AccountState::SignedOut;
-                    this.start_login(cx);
+                    this.state = AccountState::Guest;
+                    cx.notify();
                 }
                 Err(error) => {
-                    this.state = AccountState::SignedOut;
+                    this.state = AccountState::Guest;
                     cx.emit(AccountEvent::Error(format!(
-                        "无法恢复登录：{error:#}；正在加载登录二维码…"
+                        "无法恢复登录：{error:#}；已进入游客模式"
                     )));
-                    this.start_login(cx);
+                    cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    pub(super) fn enter_guest(&mut self, cx: &mut Context<Self>) {
+        if self.state == AccountState::Restoring {
+            return;
+        }
+        self.invalidate_login();
+        self.state = AccountState::Guest;
+        self.qr_image = None;
+        self.message.clear();
+        self.qq_login = None;
+        self.selected_qq = None;
+        cx.notify();
     }
 
     pub(super) fn start_login(&mut self, cx: &mut Context<Self>) {
@@ -526,11 +540,11 @@ impl CadenceView {
                 let _ = client.logout(&credential).await;
             }));
         }
-        self.clear_account_session(true, cx);
+        self.clear_account_session(cx);
     }
 
     fn handle_credential_rejected(&mut self, cx: &mut Context<Self>) {
-        self.clear_account_session(false, cx);
+        self.clear_account_session(cx);
         let message = "QQ 音乐登录凭据已失效，请重新登录".to_owned();
         self.account.update(cx, |account, cx| {
             account.message = message.clone();
@@ -539,7 +553,7 @@ impl CadenceView {
         self.notify_error(message, cx);
     }
 
-    fn clear_account_session(&mut self, restart_login: bool, cx: &mut Context<Self>) {
+    fn clear_account_session(&mut self, cx: &mut Context<Self>) {
         if self.mini_mode {
             self.restore_normal_from_account(cx);
         }
@@ -609,12 +623,10 @@ impl CadenceView {
         });
         self.account
             .update(cx, |account, _| account.message.clear());
-        if restart_login {
-            self.account
-                .update(cx, |account, cx| account.start_login(cx));
-        } else {
+        self.account.update(cx, |account, cx| {
+            account.state = AccountState::Guest;
             cx.notify();
-        }
+        });
 
         drop(RUNTIME.spawn(async move {
             let _ = tokio::task::spawn_blocking(CredentialStore::delete).await;
@@ -968,6 +980,17 @@ impl CadenceView {
                                         .chain(std::iter::once(button))
                                 },
                             )),
+                    )
+                    .child(
+                        Button::new("guest-mode")
+                            .label("以游客模式继续")
+                            .ghost()
+                            .w_full()
+                            .h(px(36.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.account
+                                    .update(cx, |account, cx| account.enter_guest(cx));
+                            })),
                     ),
             )
             .into_any_element()

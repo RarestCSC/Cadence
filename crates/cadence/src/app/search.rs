@@ -142,11 +142,7 @@ impl BrowserView {
         query: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(credential) = self.account.read(cx).credential.clone() else {
-            lock_resource(&resource).error = Some("请先登录 QQ 音乐".to_owned());
-            cx.notify();
-            return;
-        };
+        let credential = self.account.read(cx).credential.clone();
         let Some(client) = self.protocol_client.clone() else {
             lock_resource(&resource).error = Some("QQ 音乐客户端不可用".to_owned());
             cx.notify();
@@ -166,7 +162,7 @@ impl BrowserView {
         let task = RUNTIME.spawn(async move {
             tokio::time::timeout(
                 Duration::from_secs(30),
-                client.search(&credential, &query, SEARCH_PAGE_SIZE as u64),
+                client.search(credential.as_ref(), &query, SEARCH_PAGE_SIZE as u64),
             )
             .await
             .context("QQ 音乐搜索等待超过 30 秒")
@@ -200,9 +196,7 @@ impl BrowserView {
         };
         let category = self.search.category;
         let target_count = self.search.visible_counts.get(category) + SEARCH_PAGE_SIZE;
-        let Some(credential) = self.account.read(cx).credential.clone() else {
-            return;
-        };
+        let credential = self.account.read(cx).credential.clone();
         let Some(client) = self.protocol_client.clone() else {
             lock_resource(&resource).error = Some("QQ 音乐客户端不可用".to_owned());
             cx.notify();
@@ -255,19 +249,19 @@ impl BrowserView {
         let task = RUNTIME.spawn(async move {
             match category {
                 SearchCategory::Songs => client
-                    .search_songs(&credential, &query, offset, SEARCH_PAGE_SIZE as u64)
+                    .search_songs(credential.as_ref(), &query, offset, SEARCH_PAGE_SIZE as u64)
                     .await
                     .map(SearchMoreResults::Songs),
                 SearchCategory::Artists => client
-                    .search_artists(&credential, &query, offset, SEARCH_PAGE_SIZE as u64)
+                    .search_artists(credential.as_ref(), &query, offset, SEARCH_PAGE_SIZE as u64)
                     .await
                     .map(SearchMoreResults::Artists),
                 SearchCategory::Albums => client
-                    .search_albums(&credential, &query, offset, SEARCH_PAGE_SIZE as u64)
+                    .search_albums(credential.as_ref(), &query, offset, SEARCH_PAGE_SIZE as u64)
                     .await
                     .map(SearchMoreResults::Albums),
                 SearchCategory::Playlists => client
-                    .search_playlists(&credential, &query, offset, SEARCH_PAGE_SIZE as u64)
+                    .search_playlists(credential.as_ref(), &query, offset, SEARCH_PAGE_SIZE as u64)
                     .await
                     .map(SearchMoreResults::Playlists),
             }

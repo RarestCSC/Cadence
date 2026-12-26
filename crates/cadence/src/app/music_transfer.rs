@@ -459,7 +459,7 @@ async fn preview_track(
     }
     let search = tokio::time::timeout(
         Duration::from_secs(20),
-        client.search_songs(credential, &query, 0, 8),
+        client.search_songs(Some(credential), &query, 0, 8),
     )
     .await;
     let mut target_tracks = match search {

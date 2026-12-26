@@ -11,7 +11,10 @@ use gpui_component::{
     v_flex,
 };
 
-use super::{account::Account, preferences::Preferences};
+use super::{
+    account::{Account, AccountState},
+    preferences::Preferences,
+};
 use crate::{
     http::cached_image_source,
     icons::{MediaIcon, cadence_brand, media_icon_hsla},
@@ -79,6 +82,7 @@ impl NavigationView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        let signed_in = self.account.read(cx).state == AccountState::SignedIn;
         let name = self
             .account
             .read(cx)
@@ -134,16 +138,32 @@ impl NavigationView {
                                     .border_t_1()
                                     .border_color(theme.border)
                                     .pt_2()
-                                    .child(
-                                        Button::new("logout")
-                                            .label("退出登录")
-                                            .outline()
-                                            .w_full()
-                                            .h(px(44.))
-                                            .on_click(cx.listener(|_, _, _, cx| {
-                                                cx.emit(NavigationAction::Logout)
-                                            })),
-                                    ),
+                                    .when(signed_in, |menu| {
+                                        menu.child(
+                                            Button::new("logout")
+                                                .label("退出登录")
+                                                .outline()
+                                                .w_full()
+                                                .h(px(44.))
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(NavigationAction::Logout)
+                                                })),
+                                        )
+                                    })
+                                    .when(!signed_in, |menu| {
+                                        menu.child(
+                                            Button::new("login")
+                                                .label("登录 QQ 音乐")
+                                                .outline()
+                                                .w_full()
+                                                .h(px(44.))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.account.update(cx, |account, cx| {
+                                                        account.start_login(cx)
+                                                    });
+                                                })),
+                                        )
+                                    }),
                             ),
                     )
                     .with_priority(10),

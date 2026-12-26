@@ -178,7 +178,7 @@ mod tests {
         let client = ProtocolClient::new().expect("create protocol client");
         let results = tokio::time::timeout(
             Duration::from_secs(30),
-            client.search(&credential, "周杰伦", 3),
+            client.search(Some(&credential), "周杰伦", 3),
         )
         .await
         .expect("search timed out")
