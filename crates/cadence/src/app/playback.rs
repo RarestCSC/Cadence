@@ -9,7 +9,7 @@ use cadence_api::{
 };
 use futures_util::future::FutureExt as _;
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
-use gpui::{Context, Entity, EventEmitter};
+use gpui::{Context, Entity, EventEmitter, WeakEntity};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -440,6 +440,7 @@ async fn prepare_playback_option(
 enum PlaybackLoadEvent {
     ResolvingOptions,
     Options(Vec<Quality>),
+    LyricsTrackResolved(Track),
     Finished(anyhow::Result<(PreparedPlayback, PlaybackLocation, Vec<Quality>)>),
 }
 
@@ -769,7 +770,13 @@ async fn prepare_playback_stream(
                 track.title
             );
         }
-        resolve_playable_track(client, track, candidates).await?
+        let resolved = resolve_playable_track(client, track, candidates).await?;
+        if platform == "itunes" {
+            let _ = sender
+                .send(PlaybackLoadEvent::LyricsTrackResolved(resolved.clone()))
+                .await;
+        }
+        resolved
     };
     let mut qq_error = None;
     if platform == "qq" {
@@ -998,14 +1005,15 @@ impl Playback {
             .track()
             .is_some_and(|current| current.mid == track.mid);
         let playback = cx.weak_entity();
-        if let (Some(credential), Some(client)) = (credential.clone(), client.clone()) {
+        if platform == "qq" {
             self.lyrics.update(cx, |lyrics, cx| {
                 lyrics.ensure_track_lyrics(
-                    client,
-                    credential,
+                    client.clone(),
+                    credential.clone(),
                     track.as_ref().clone(),
+                    None,
                     current_is_same_track,
-                    playback,
+                    playback.clone(),
                     cx,
                 );
             });
@@ -1038,6 +1046,8 @@ impl Playback {
 
         let track_title = track.title.clone();
         let candidate_tracks = candidates.to_vec();
+        let lyrics_track = track.as_ref().clone();
+        let lyrics_playback = playback;
         let (sender, mut receiver) = mpsc::channel(1);
         // 丢弃 Tokio JoinHandle 会让任务继续运行。即使界面已离开，缓存准备仍可完成；
         // 通道关闭只表示结果无人接收，不能因此改变已启动任务的执行路径。
@@ -1086,6 +1096,16 @@ impl Playback {
                         PlaybackLoadEvent::ResolvingOptions => {}
                         PlaybackLoadEvent::Options(available_qualities) => {
                             this.state.available_qualities = available_qualities;
+                        }
+                        PlaybackLoadEvent::LyricsTrackResolved(resolved) => {
+                            this.handle_lyrics_track_resolved(
+                                generation,
+                                &lyrics_track,
+                                current_is_same_track,
+                                resolved,
+                                lyrics_playback.clone(),
+                                cx,
+                            );
                         }
                         PlaybackLoadEvent::Finished(result) => {
                             let waiters = std::mem::take(&mut this.state.load.xiaoyue_waiters);
@@ -1142,6 +1162,33 @@ impl Playback {
             }
         })
         .detach();
+    }
+
+    pub(super) fn handle_lyrics_track_resolved(
+        &mut self,
+        generation: u64,
+        queue_track: &Track,
+        current_is_same_track: bool,
+        resolved: Track,
+        playback: WeakEntity<Playback>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.load.is_current(generation) {
+            return;
+        }
+        let client = self.protocol_client.clone();
+        let credential = self.account.read(cx).credential.clone();
+        self.lyrics.update(cx, |lyrics, cx| {
+            lyrics.ensure_track_lyrics(
+                client,
+                credential,
+                queue_track.clone(),
+                Some(resolved),
+                current_is_same_track,
+                playback,
+                cx,
+            );
+        });
     }
 
     pub(super) fn toggle_playback(&mut self, cx: &mut Context<Self>) {

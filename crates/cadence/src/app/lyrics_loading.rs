@@ -2,12 +2,15 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::playback::Playback;
-use cadence_api::{CredentialSession, ProtocolClient, Track};
+use super::search_provider::strict_recording_match;
+use anyhow::{Context as _, Result, bail};
+use cadence_api::{CredentialSession, LyricResult, ProtocolClient, Track};
 use gpui::{Context, WeakEntity};
 use hashbrown::HashMap;
+use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::lyrics::{ParsedLyrics, parse_lyrics};
@@ -16,6 +19,9 @@ use crate::lyrics_cache::LyricDiskCache;
 use crate::runtime::RUNTIME;
 
 const LYRIC_CACHE_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const LYRIC_NETWORK_BUDGET: Duration = Duration::from_secs(8);
+const QQ_ANONYMOUS_LYRIC_TIMEOUT: Duration = Duration::from_secs(4);
+const LRCLIB_API_URL: &str = "https://lrclib.net/api";
 
 #[derive(Clone)]
 pub(super) struct MemoryLyrics {
@@ -27,6 +33,285 @@ impl MemoryLyrics {
     fn is_fresh(&self, now_secs: u64) -> bool {
         now_secs.saturating_sub(self.fetched_at_secs) < LYRIC_CACHE_TTL.as_secs()
     }
+}
+
+fn track_platform(track: &Track) -> &str {
+    let platform = track.source_platform.trim();
+    if platform.is_empty() { "qq" } else { platform }
+}
+
+fn qq_lyrics_track(queue_track: &Track, resolved: Option<&Track>) -> Option<Track> {
+    let candidate = if track_platform(queue_track) == "qq" {
+        queue_track
+    } else {
+        resolved.filter(|track| track_platform(track) == "qq")?
+    };
+    let mid = candidate.mid.trim();
+    if mid.is_empty() || mid != candidate.mid || mid.starts_with("itunes:") {
+        return None;
+    }
+    Some(candidate.clone())
+}
+
+#[derive(Debug)]
+enum LyricsOrigin {
+    AuthenticatedQq(Track),
+    AnonymousQq(Track),
+    Public,
+}
+
+fn lyrics_origin(
+    queue_track: &Track,
+    resolved: Option<&Track>,
+    has_credential: bool,
+    has_client: bool,
+) -> LyricsOrigin {
+    match qq_lyrics_track(queue_track, resolved) {
+        Some(track) if has_credential => LyricsOrigin::AuthenticatedQq(track),
+        Some(track) if has_client => LyricsOrigin::AnonymousQq(track),
+        _ => LyricsOrigin::Public,
+    }
+}
+
+fn ensure_timed_lyrics(result: LyricResult) -> Result<LyricResult> {
+    if parse_lyrics(
+        &result.lyric,
+        result.trans_lyric.as_deref(),
+        result.roma_lyric.as_deref(),
+    )
+    .lines
+    .is_empty()
+    {
+        bail!("歌词来源未返回带时间轴的歌词");
+    }
+    Ok(result)
+}
+
+async fn await_lyrics_within<F, T>(
+    deadline: Instant,
+    max_wait: Duration,
+    future: F,
+    label: &str,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .min(max_wait);
+    if remaining.is_zero() {
+        bail!("{label}超过等待时限");
+    }
+    match tokio::time::timeout(remaining, future).await {
+        Ok(result) => result,
+        Err(_) => bail!("{label}超过等待时限"),
+    }
+}
+
+async fn fetch_track_lyrics(
+    client: Option<&ProtocolClient>,
+    credential: Option<&CredentialSession>,
+    queue_track: &Track,
+    resolved: Option<&Track>,
+    deadline: Instant,
+) -> Result<LyricResult> {
+    match lyrics_origin(
+        queue_track,
+        resolved,
+        credential.is_some(),
+        client.is_some(),
+    ) {
+        LyricsOrigin::AuthenticatedQq(track) => {
+            let Some(client) = client else {
+                bail!("QQ 音乐客户端不可用，无法加载登录态歌词");
+            };
+            let Some(credential) = credential else {
+                bail!("QQ 音乐登录会话不可用");
+            };
+            let result = await_lyrics_within(
+                deadline,
+                LYRIC_NETWORK_BUDGET,
+                client.lyrics(credential, &track),
+                "QQ 音乐歌词请求",
+            )
+            .await
+            .with_context(|| format!("无法加载“{}”的歌词", queue_track.title))?;
+            ensure_timed_lyrics(result)
+        }
+        LyricsOrigin::AnonymousQq(track) => {
+            let qq_result = match client {
+                Some(client) => await_lyrics_within(
+                    deadline,
+                    QQ_ANONYMOUS_LYRIC_TIMEOUT,
+                    client.lyrics_anonymous(&track),
+                    "QQ 音乐匿名歌词请求",
+                )
+                .await
+                .and_then(ensure_timed_lyrics),
+                None => Err(anyhow::anyhow!("QQ 音乐客户端不可用")),
+            };
+            match qq_result {
+                Ok(result) => Ok(result),
+                Err(qq_error) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        bail!("QQ 音乐匿名歌词不可用（{qq_error:#}），公开歌词查询已超过总时限");
+                    }
+                    match await_lyrics_within(
+                        deadline,
+                        remaining,
+                        fetch_public_lyrics(queue_track),
+                        "公开歌词查询",
+                    )
+                    .await
+                    {
+                        Ok(result) => Ok(result),
+                        Err(public_error) => bail!(
+                            "QQ 音乐匿名歌词不可用（{qq_error:#}）；公开歌词源不可用（{public_error:#}）"
+                        ),
+                    }
+                }
+            }
+        }
+        LyricsOrigin::Public => await_lyrics_within(
+            deadline,
+            LYRIC_NETWORK_BUDGET,
+            fetch_public_lyrics(queue_track),
+            "公开歌词查询",
+        )
+        .await
+        .with_context(|| format!("无法加载“{}”的歌词", queue_track.title)),
+    }
+}
+
+fn lrclib_track_from_value(value: &Value) -> Option<Track> {
+    let title = value.get("trackName").and_then(Value::as_str)?.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let artists = value.get("artistName").and_then(Value::as_str)?.trim();
+    if artists.is_empty() {
+        return None;
+    }
+    let duration_seconds = value
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|duration| *duration > 0.)
+        .map(|duration| duration.round() as u64)?;
+    Some(Track {
+        source_platform: "lrclib".to_owned(),
+        source_label: "LRCLIB".to_owned(),
+        alternatives: Vec::new(),
+        song_id: None,
+        song_type: 0,
+        mid: value
+            .get("id")
+            .and_then(Value::as_u64)
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "lrclib".to_owned()),
+        media_mid: None,
+        standard_size_bytes: None,
+        high_size_bytes: None,
+        lossless_size_bytes: None,
+        hi_res_size_bytes: None,
+        atmos_stereo_size_bytes: None,
+        atmos_surround_size_bytes: None,
+        master_size_bytes: None,
+        title: title.to_owned(),
+        artists: artists.to_owned(),
+        artist_details: Vec::new(),
+        album: value
+            .get("albumName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        album_mid: String::new(),
+        cover_url: None,
+        duration_seconds,
+    })
+}
+
+fn select_public_lyrics(track: &Track, records: &[Value]) -> Result<Option<LyricResult>> {
+    let mut matched = Vec::new();
+    for record in records {
+        let Some(candidate) = lrclib_track_from_value(record) else {
+            continue;
+        };
+        if !strict_recording_match(track, &candidate) {
+            continue;
+        }
+        let Some(synced) = record.get("syncedLyrics").and_then(Value::as_str) else {
+            continue;
+        };
+        if parse_lyrics(synced, None, None).lines.is_empty() {
+            continue;
+        }
+        matched.push(synced.to_owned());
+    }
+    if matched.len() > 1 {
+        bail!("公开歌词源存在多个无法区分的匹配录音");
+    }
+    Ok(matched.into_iter().next().map(|lyric| LyricResult {
+        id: track.mid.clone(),
+        lyric,
+        trans_lyric: None,
+        roma_lyric: None,
+    }))
+}
+
+async fn fetch_public_lyrics(track: &Track) -> Result<LyricResult> {
+    let title = track.title.trim();
+    let artists = track.artists.trim();
+    if title.is_empty() || artists.is_empty() {
+        bail!("缺少歌曲名或歌手，无法查询公开歌词");
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
+        .timeout(LYRIC_NETWORK_BUDGET)
+        .redirect(reqwest::redirect::Policy::limited(2))
+        .user_agent(concat!("Cadence/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("无法创建公开歌词客户端")?;
+    if !track.album.trim().is_empty() && track.duration_seconds > 0 {
+        let duration = track.duration_seconds.to_string();
+        let response = client
+            .get(format!("{LRCLIB_API_URL}/get"))
+            .query(&[
+                ("track_name", title),
+                ("artist_name", artists),
+                ("album_name", track.album.trim()),
+                ("duration", duration.as_str()),
+            ])
+            .send()
+            .await
+            .context("LRCLIB 精确查询请求失败")?;
+        let status = response.status();
+        if status.is_success() {
+            let value: Value = response
+                .json()
+                .await
+                .context("LRCLIB 精确查询结果格式无效")?;
+            if let Some(result) = select_public_lyrics(track, std::slice::from_ref(&value))? {
+                return Ok(result);
+            }
+        } else if status != reqwest::StatusCode::NOT_FOUND {
+            bail!("LRCLIB 精确查询返回 HTTP {status}");
+        }
+    }
+    let response = client
+        .get(format!("{LRCLIB_API_URL}/search"))
+        .query(&[("track_name", title), ("artist_name", artists)])
+        .send()
+        .await
+        .context("LRCLIB 搜索请求失败")?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("LRCLIB 搜索返回 HTTP {status}");
+    }
+    let records: Vec<Value> = response.json().await.context("LRCLIB 搜索结果格式无效")?;
+    select_public_lyrics(track, &records)?
+        .ok_or_else(|| anyhow::anyhow!("公开歌词源未找到严格匹配的时间轴歌词"))
 }
 
 pub(super) struct LyricsCache {
@@ -116,9 +401,10 @@ enum LyricLoadEvent {
 impl LyricsCache {
     pub(super) fn ensure_track_lyrics(
         &mut self,
-        client: ProtocolClient,
-        credential: CredentialSession,
+        client: Option<ProtocolClient>,
+        credential: Option<CredentialSession>,
         track: Track,
+        resolved: Option<Track>,
         current_is_same_track: bool,
         playback: WeakEntity<Playback>,
         cx: &mut Context<Self>,
@@ -180,18 +466,29 @@ impl LyricsCache {
                 had_cached = true;
             }
 
-            let result = match client.lyrics(&credential, &track).await {
-                Ok(result) => {
+            let deadline = Instant::now() + LYRIC_NETWORK_BUDGET;
+            let result = match fetch_track_lyrics(
+                client.as_ref(),
+                credential.as_ref(),
+                &track,
+                resolved.as_ref(),
+                deadline,
+            )
+            .await
+            {
+                Ok(mut result) => {
+                    result.id = worker_mid.clone();
                     let fetched_at_secs = unix_timestamp_secs();
+                    let parsed = Arc::new(parse_lyrics(
+                        &result.lyric,
+                        result.trans_lyric.as_deref(),
+                        result.roma_lyric.as_deref(),
+                    ));
                     if let Some(cache) = disk_cache.as_ref() {
                         let _ = cache.save(fetched_at_secs, &result).await;
                     }
                     Ok(MemoryLyrics {
-                        parsed: Arc::new(parse_lyrics(
-                            &result.lyric,
-                            result.trans_lyric.as_deref(),
-                            result.roma_lyric.as_deref(),
-                        )),
+                        parsed,
                         fetched_at_secs,
                     })
                 }
@@ -294,6 +591,196 @@ mod tests {
         assert!(cache.adopt_pending("song"));
         assert_eq!(cache.adopted["song"].parsed, changed.parsed);
         assert!(!cache.adopt_pending("song"));
+    }
+
+    fn track(platform: &str, mid: &str, title: &str, artists: &str, duration: u64) -> Track {
+        Track {
+            source_platform: platform.to_owned(),
+            source_label: platform.to_owned(),
+            alternatives: Vec::new(),
+            song_id: None,
+            song_type: 0,
+            mid: mid.to_owned(),
+            media_mid: None,
+            standard_size_bytes: None,
+            high_size_bytes: None,
+            lossless_size_bytes: None,
+            hi_res_size_bytes: None,
+            atmos_stereo_size_bytes: None,
+            atmos_surround_size_bytes: None,
+            master_size_bytes: None,
+            title: title.to_owned(),
+            artists: artists.to_owned(),
+            artist_details: Vec::new(),
+            album: String::new(),
+            album_mid: String::new(),
+            cover_url: None,
+            duration_seconds: duration,
+        }
+    }
+
+    #[test]
+    fn test_guest_qq_and_itunes_resolved_lyrics_origin() {
+        let qq = track("", "qq-mid", "晴天", "周杰伦", 269);
+        assert!(matches!(
+            lyrics_origin(&qq, None, false, true),
+            LyricsOrigin::AnonymousQq(track) if track.mid == "qq-mid"
+        ));
+        assert!(matches!(
+            lyrics_origin(&qq, None, true, true),
+            LyricsOrigin::AuthenticatedQq(track) if track.mid == "qq-mid"
+        ));
+
+        let itunes = track("itunes", "itunes:42", "晴天", "周杰伦", 269);
+        let resolved_qq = track("qq", "qq-resolved", "晴天", "周杰伦", 269);
+        assert!(matches!(
+            lyrics_origin(&itunes, Some(&resolved_qq), false, true),
+            LyricsOrigin::AnonymousQq(track) if track.mid == "qq-resolved"
+        ));
+        assert!(matches!(
+            lyrics_origin(&itunes, Some(&resolved_qq), true, true),
+            LyricsOrigin::AuthenticatedQq(track) if track.mid == "qq-resolved"
+        ));
+
+        let resolved_wy = track("wy", "123456", "晴天", "周杰伦", 269);
+        assert!(matches!(
+            lyrics_origin(&itunes, Some(&resolved_wy), true, true),
+            LyricsOrigin::Public
+        ));
+        assert!(matches!(
+            lyrics_origin(&itunes, None, false, true),
+            LyricsOrigin::Public
+        ));
+    }
+
+    #[test]
+    fn test_public_lyrics_require_strict_match_and_synced_timestamps() {
+        let queue = track("qq", "qq-mid", "黑色幽默", "周杰伦", 283);
+        let mut queue = queue;
+        queue.album = "Jay".to_owned();
+        let record = |artist: &str, album: &str, duration: u64, synced: Option<&str>| {
+            serde_json::json!({
+                "id": 1,
+                "trackName": "黑色幽默",
+                "artistName": artist,
+                "albumName": album,
+                "duration": duration,
+                "syncedLyrics": synced,
+            })
+        };
+        let valid = record("周杰伦", "Jay", 283, Some("[00:01.00]你好"));
+        assert_eq!(
+            select_public_lyrics(&queue, &[valid.clone()])
+                .unwrap()
+                .unwrap()
+                .lyric,
+            "[00:01.00]你好"
+        );
+        assert!(
+            select_public_lyrics(&queue, &[record("周杰伦", "Jay", 283, Some("纯文本歌词"))])
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            select_public_lyrics(
+                &queue,
+                &[
+                    record("其他歌手", "Jay", 283, Some("[00:01.00]错歌手")),
+                    record("周杰伦", "Jay (Live)", 283, Some("[00:01.00]现场版")),
+                    record("周杰伦", "Jay", 290, Some("[00:01.00]时长不符")),
+                ]
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(select_public_lyrics(&queue, &[valid.clone(), valid]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_resolved_lyrics_use_queue_track_cache_key() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cadence-resolved-lyrics-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let disk = LyricDiskCache::with_root_for_test(root.clone());
+        let mut result = LyricResult {
+            id: "qq-resolved".to_owned(),
+            lyric: "[00:01.00]time axis".to_owned(),
+            trans_lyric: None,
+            roma_lyric: None,
+        };
+        result = ensure_timed_lyrics(result).unwrap();
+        result.id = "itunes:42".to_owned();
+        disk.save(100, &result).await.unwrap();
+
+        let loaded = disk.load("itunes:42").await.unwrap().unwrap();
+        assert_eq!(loaded.lyrics.id, "itunes:42");
+        assert_eq!(loaded.lyrics.lyric, "[00:01.00]time axis");
+        assert!(disk.load("qq-resolved").await.unwrap().is_none());
+        assert!(
+            ensure_timed_lyrics(LyricResult {
+                id: "itunes:42".to_owned(),
+                lyric: "plain text".to_owned(),
+                trans_lyric: None,
+                roma_lyric: None,
+            })
+            .is_err()
+        );
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[gpui::test]
+    fn test_guest_qq_uses_cached_lyrics_without_credentials(cx: &mut gpui::TestAppContext) {
+        use super::super::account::Account;
+        use super::super::playback::PlaybackState;
+        use super::super::preferences::Preferences;
+        use crate::design::{AppFonts, ColorTheme};
+        use crate::settings::AppSettings;
+        use crate::singleflight::SingleFlight;
+        use gpui::{AppContext as _, font};
+
+        let preferences = cx.new(|_| Preferences {
+            settings: AppSettings::default(),
+            fonts: AppFonts {
+                ui: font(".SystemUIFont"),
+                monospace: font(".SystemUIFont"),
+                lyrics: font(".SystemUIFont"),
+            },
+            color_theme: ColorTheme::default(),
+            writer: None,
+        });
+        let account = cx.new(|_| Account::new(None, String::new()));
+        let lyrics = cx.new(|_| {
+            let mut cache = LyricsCache::new(None);
+            cache.adopted.insert(
+                "qq-mid".to_owned(),
+                cached("[00:01.00]cached", unix_timestamp_secs()),
+            );
+            cache
+        });
+        let playback = cx.new(|cx| {
+            Playback::new(
+                PlaybackState::new(None, &preferences.read(cx).settings),
+                account,
+                preferences,
+                lyrics.clone(),
+                None,
+                None,
+                SingleFlight::default(),
+            )
+        });
+        let weak = playback.downgrade();
+        let qq_track = track("", "qq-mid", "晴天", "周杰伦", 269);
+        lyrics.update(cx, |cache, cx| {
+            cache.ensure_track_lyrics(None, None, qq_track, None, true, weak, cx);
+            assert!(cache.adopted.contains_key("qq-mid"));
+            assert!(!cache.loading.contains("qq-mid"));
+            assert!(!cache.errors.contains_key("qq-mid"));
+        });
     }
 
     #[test]

@@ -329,6 +329,68 @@ fn test_next_at_queue_end(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn test_late_itunes_lyrics_resolution_does_not_attach_to_current_track(cx: &mut TestAppContext) {
+    let preferences = cx.new(|_| Preferences {
+        settings: AppSettings::default(),
+        fonts: AppFonts {
+            ui: font(".SystemUIFont"),
+            monospace: font(".SystemUIFont"),
+            lyrics: font(".SystemUIFont"),
+        },
+        color_theme: ColorTheme::default(),
+        writer: None,
+    });
+    let account = cx.new(|_| Account::new(None, String::new()));
+    let lyrics = cx.new(|_| LyricsCache::new(None));
+    let playback = cx.new(|cx| {
+        Playback::new(
+            PlaybackState::new(None, &preferences.read(cx).settings),
+            account,
+            preferences,
+            lyrics.clone(),
+            None,
+            None,
+            SingleFlight::default(),
+        )
+    });
+    let mut itunes = track("itunes:1");
+    itunes.source_platform = "itunes".to_owned();
+    let resolved = track("qq-resolved");
+
+    playback.update(cx, |playback, cx| {
+        let first_generation = playback.state.load.invalidate();
+        playback.state.current_track = Some(1);
+        playback.state.load.track = Some(1);
+        playback.state.load.invalidate();
+        let weak = cx.weak_entity();
+        playback.handle_lyrics_track_resolved(
+            first_generation,
+            &itunes,
+            false,
+            resolved.clone(),
+            weak,
+            cx,
+        );
+
+        let logout_generation = playback.state.load.invalidate();
+        playback.invalidate_session();
+        let weak = cx.weak_entity();
+        playback.handle_lyrics_track_resolved(
+            logout_generation,
+            &itunes,
+            false,
+            resolved,
+            weak,
+            cx,
+        );
+    });
+    lyrics.read_with(cx, |cache, _| {
+        assert!(!cache.loading.contains(&itunes.mid));
+        assert!(!cache.errors.contains_key(&itunes.mid));
+    });
+}
+
 #[test]
 fn test_shuffle_recommendations() {
     for continuation in [

@@ -254,9 +254,13 @@ impl PlayerControlsView {
             .as_ref()
             .and_then(|mid| tracks.iter().position(|track| track.mid == *mid));
         let open_scroll = scroll.clone();
+        let panel_background = cx.theme().muted.alpha(0.96);
+        let panel_radius = cx.theme().radius;
         Popover::new("playback-queue")
             .appearance(false)
             .anchor(Anchor::BottomRight)
+            .bg(panel_background)
+            .rounded(panel_radius)
             .on_open_change(move |open, _, _| {
                 if *open && let Some(index) = current_index {
                     open_scroll.scroll_to_item_strict(index, ScrollStrategy::Center);
@@ -317,9 +321,9 @@ impl PlayerControlsView {
                                         .p_2()
                                         .rounded(theme.radius)
                                         .when(current, |row| {
-                                            row.bg(theme.secondary).text_color(theme.primary)
+                                            row.bg(theme.list_active).text_color(theme.foreground)
                                         })
-                                        .hover(|style| style.bg(theme.secondary))
+                                        .hover(|style| style.bg(theme.list_hover))
                                         .on_click(move |_, _, cx| {
                                             let action = PlayerAction::QueueTrack(mid.clone());
                                             let _ = controls.update(cx, |_, cx| cx.emit(action));
@@ -328,7 +332,11 @@ impl PlayerControlsView {
                                             div()
                                                 .w(px(18.))
                                                 .text_sm()
-                                                .text_color(theme.muted_foreground)
+                                                .text_color(if current {
+                                                    theme.primary
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
                                                 .child((index + 1).to_string()),
                                         )
                                         .child(
@@ -339,6 +347,7 @@ impl PlayerControlsView {
                                                     div()
                                                         .truncate()
                                                         .text_sm()
+                                                        .text_color(theme.foreground)
                                                         .child(track.title.clone()),
                                                 )
                                                 .child(

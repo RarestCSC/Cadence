@@ -26,6 +26,26 @@ struct LyricResponse {
 }
 
 impl ProtocolClient {
+    pub async fn lyrics_anonymous(&self, track: &Track) -> Result<LyricResult> {
+        let mid = anonymous_song_mid(track)?;
+        let data = self
+            .call_anonymous(
+                "music.musichallSong.PlayLyricInfo",
+                "GetPlayLyricInfo",
+                json!({
+                    "crypt": 0,
+                    "roma": 0,
+                    "songMID": mid,
+                    "trans": 1,
+                    "type": 0,
+                }),
+                self.anonymous_guid(),
+            )
+            .await
+            .with_context(|| format!("无法匿名加载“{}”的歌词", track.title))?;
+        parse_lyric_result(data, mid).with_context(|| format!("无法解析“{}”的歌词", track.title))
+    }
+
     pub async fn lyrics(
         &self,
         credential: &CredentialSession,
@@ -76,6 +96,18 @@ impl ProtocolClient {
         parse_lyric_result(fallback, &track.mid)
             .with_context(|| format!("无法解析“{}”的歌词", track.title))
     }
+}
+
+fn anonymous_song_mid(track: &Track) -> Result<&str> {
+    let platform = track.source_platform.trim();
+    if !platform.is_empty() && platform != "qq" {
+        bail!("匿名歌词仅支持 QQ 音乐曲目");
+    }
+    let mid = track.mid.trim();
+    if mid.is_empty() || mid != track.mid || mid.starts_with("itunes:") {
+        bail!("QQ 音乐曲目缺少有效的 songmid");
+    }
+    Ok(mid)
 }
 
 fn parse_lyric_result(data: Value, id: &str) -> Result<LyricResult> {
@@ -147,6 +179,54 @@ mod tests {
     use super::*;
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write as _;
+
+    fn test_track(platform: &str, mid: &str) -> Track {
+        serde_json::from_value(json!({
+            "source_platform": platform,
+            "source_label": "",
+            "alternatives": [],
+            "song_id": null,
+            "song_type": 0,
+            "mid": mid,
+            "media_mid": null,
+            "standard_size_bytes": null,
+            "high_size_bytes": null,
+            "lossless_size_bytes": null,
+            "hi_res_size_bytes": null,
+            "atmos_stereo_size_bytes": null,
+            "atmos_surround_size_bytes": null,
+            "master_size_bytes": null,
+            "title": "title",
+            "artists": "artist",
+            "artist_details": [],
+            "album": "",
+            "album_mid": "",
+            "cover_url": null,
+            "duration_seconds": 180,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn test_anonymous_lyrics_rejects_non_qq_or_invalid_mid() {
+        for (platform, mid) in [
+            ("itunes", "itunes:1"),
+            ("qq", "itunes:1"),
+            ("qq", ""),
+            ("qq", " qq-mid"),
+            ("wy", "123456"),
+        ] {
+            assert!(anonymous_song_mid(&test_track(platform, mid)).is_err());
+        }
+        assert_eq!(
+            anonymous_song_mid(&test_track("", "qq-mid")).unwrap(),
+            "qq-mid"
+        );
+        assert_eq!(
+            anonymous_song_mid(&test_track("qq", "qq-mid")).unwrap(),
+            "qq-mid"
+        );
+    }
 
     #[test]
     fn test_lyric_field_compatibility() {

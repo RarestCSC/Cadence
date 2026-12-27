@@ -82,6 +82,7 @@ const MINI_QUEUE_GAP: f32 = 4.;
 const MINI_QUEUE_USEFUL_HEIGHT: f32 = 56.;
 const MINI_BOTTOM_PADDING: f32 = 8.;
 const MINI_VERTICAL_PADDING: f32 = MINI_BOTTOM_PADDING * 2.;
+const MINI_LYRIC_LINE_HEIGHT: f32 = 1.618_034;
 const MINI_TRANSITION_TIMEOUT: Duration = Duration::from_millis(600);
 
 fn window_is_floating(window: &Window) -> bool {
@@ -1433,15 +1434,42 @@ impl CadenceView {
                     .child(title_text),
             );
 
-        let lyrics_area = v_flex()
-            .flex_1()
-            .min_h_0()
+        let rem_size = window.rem_size();
+        let active_line_height = (rem_size * 0.875 * MINI_LYRIC_LINE_HEIGHT).round();
+        let secondary_line_height = (rem_size * 0.75 * MINI_LYRIC_LINE_HEIGHT).round();
+        let lyric_gap = px(2.);
+        let play_button_bottom = px(MINI_BOTTOM_PADDING + 40.);
+        let lyric_slot_top = play_button_bottom + px(4.);
+        let lyric_slot_bottom = px(MINI_BOTTOM_PADDING) + player_height;
+        let target_bottom =
+            (px(MINI_VERTICAL_PADDING) + player_height).min(window.viewport_size().height);
+        let delta =
+            f32::from(play_button_bottom + target_bottom - lyric_slot_top - lyric_slot_bottom) / 2.;
+        let mut lyric_top_padding = px((2. * delta).max(0.));
+        let mut lyric_bottom_padding = px((-2. * delta).max(0.));
+        let base_available = (lyric_slot_bottom - lyric_slot_top).max(px(0.));
+        let compensated_available =
+            (base_available - lyric_top_padding - lyric_bottom_padding).max(px(0.));
+        let two_line_height = active_line_height + lyric_gap + secondary_line_height;
+        let mut show_secondary = lyric_secondary.is_some();
+        let needed_height = if show_secondary {
+            two_line_height
+        } else {
+            active_line_height
+        };
+        if needed_height > compensated_available {
+            lyric_top_padding = px(0.);
+            lyric_bottom_padding = px(0.);
+            if show_secondary && two_line_height > base_available {
+                show_secondary = false;
+            }
+        }
+        let mut lyric_group = v_flex()
+            .flex_shrink_0()
             .w_full()
             .items_center()
             .justify_center()
-            .overflow_hidden()
-            .gap(px(2.))
-            .pb(px(12.))
+            .gap(lyric_gap)
             .child(
                 div()
                     .id("mini-lyric-active")
@@ -1449,24 +1477,36 @@ impl CadenceView {
                     .text_center()
                     .truncate()
                     .text_sm()
+                    .line_height(relative(MINI_LYRIC_LINE_HEIGHT))
                     .text_color(if lyric_active {
                         theme.foreground
                     } else {
                         muted
                     })
                     .child(lyric_text),
-            )
-            .when_some(lyric_secondary, |this, text| {
-                this.child(
-                    div()
-                        .w_full()
-                        .text_center()
-                        .truncate()
-                        .text_xs()
-                        .text_color(muted)
-                        .child(text),
-                )
-            });
+            );
+        if show_secondary && let Some(text) = lyric_secondary {
+            lyric_group = lyric_group.child(
+                div()
+                    .w_full()
+                    .text_center()
+                    .truncate()
+                    .text_xs()
+                    .line_height(relative(MINI_LYRIC_LINE_HEIGHT))
+                    .text_color(muted)
+                    .child(text),
+            );
+        }
+        let lyrics_area = v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .pt(lyric_top_padding)
+            .pb(lyric_bottom_padding)
+            .child(lyric_group);
 
         let controls_row = h_flex()
             .flex_shrink_0()
@@ -1686,6 +1726,7 @@ impl CadenceView {
                     .h(queue_height)
                     .flex_shrink_0()
                     .rounded(px(8.))
+                    .bg(theme.muted.alpha(0.96))
                     .p_1()
                     .child(body),
             )

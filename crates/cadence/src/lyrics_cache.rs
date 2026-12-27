@@ -45,6 +45,11 @@ impl LyricDiskCache {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_root_for_test(root: PathBuf) -> Self {
+        Self::with_root(root)
+    }
+
     pub async fn load(&self, mid: &str) -> Result<Option<CachedLyrics>> {
         let path = self.path(mid);
         let bytes = match tokio::fs::read(&path).await {
