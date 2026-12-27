@@ -7,9 +7,12 @@ use anyhow::Context as _;
 use cadence_api::{
     CredentialSession, PlaybackOption, PlaylistPage, ProtocolClient, Quality, Track,
 };
+use futures_util::future::FutureExt as _;
+use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use gpui::{Context, Entity, EventEmitter};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::cache::{AudioCache, PreparedStream};
 use crate::player::{AudioPlayer, PreparedPlayback};
@@ -18,7 +21,7 @@ use crate::settings::{
     AppSettings, CdnCacheStore, PersistedPlayback, PersistedQueueContinuation, RepeatMode,
 };
 use crate::source::SourceScript;
-use crate::source_runtime::{fetch_playback, log_script_error};
+use crate::source_runtime::{fetch_playback_cancellable, log_script_error, sanitize_log_text};
 
 use super::account::Account;
 use super::lyrics_loading::LyricsCache;
@@ -534,9 +537,137 @@ fn match_itunes_qq_track(itunes: &Track, candidates: &[Track]) -> Option<Track> 
         .cloned()
 }
 
+async fn search_netease_track(track: &Track) -> anyhow::Result<Option<Track>> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            reqwest::Client::builder()
+                .no_proxy()
+                .dns_resolver(Arc::new(crate::source::PublicDns))
+                .connect_timeout(Duration::from_secs(4))
+                .timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::limited(2))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("网易云音乐搜索客户端不可用：{error}"))?;
+    let query = format!("{} {}", track.title.trim(), track.artists.trim());
+    let response = client
+        .get("https://music.163.com/api/cloudsearch/pc")
+        .query(&[
+            ("s", query.as_str()),
+            ("type", "1"),
+            ("offset", "0"),
+            ("limit", "20"),
+        ])
+        .header("Referer", "https://music.163.com/")
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120 Safari/537.36",
+        )
+        .send()
+        .await
+        .context("网易云音乐公开搜索请求失败")?;
+    anyhow::ensure!(
+        response.status().is_success(),
+        "网易云音乐公开搜索返回 HTTP {}",
+        response.status()
+    );
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .context("网易云音乐搜索结果格式无效")?;
+    let songs = value
+        .pointer("/result/songs")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut matches = Vec::new();
+    for song in songs {
+        let Some(id) = song.get("id").and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
+        }) else {
+            continue;
+        };
+        let Some(title) = song
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        else {
+            continue;
+        };
+        let artists = song
+            .get("ar")
+            .or_else(|| song.get("artists"))
+            .and_then(serde_json::Value::as_array)
+            .map(|artists| {
+                artists
+                    .iter()
+                    .filter_map(|artist| artist.get("name").and_then(serde_json::Value::as_str))
+                    .filter(|name| !name.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" / ")
+            })
+            .unwrap_or_default();
+        if artists.is_empty() {
+            continue;
+        }
+        let Some(duration_ms) = song.get("dt").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let album = song
+            .get("al")
+            .and_then(|album| album.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let cover_url = song
+            .get("al")
+            .and_then(|album| album.get("picUrl"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let candidate = Track {
+            source_platform: "wy".to_owned(),
+            source_label: "网易云音乐".to_owned(),
+            alternatives: Vec::new(),
+            song_id: Some(id),
+            song_type: 0,
+            mid: id.to_string(),
+            media_mid: None,
+            standard_size_bytes: None,
+            high_size_bytes: None,
+            lossless_size_bytes: None,
+            hi_res_size_bytes: None,
+            atmos_stereo_size_bytes: None,
+            atmos_surround_size_bytes: None,
+            master_size_bytes: None,
+            title: title.to_owned(),
+            artists,
+            artist_details: Vec::new(),
+            album,
+            album_mid: String::new(),
+            cover_url,
+            duration_seconds: duration_ms / 1000,
+        };
+        if strict_recording_match(track, &candidate) {
+            matches.push(candidate);
+        }
+    }
+    Ok(matches
+        .into_iter()
+        .min_by_key(|candidate| track.duration_seconds.abs_diff(candidate.duration_seconds)))
+}
+
 async fn resolve_playable_track(
     client: Option<&ProtocolClient>,
     track: &Track,
+    candidates: &[Track],
 ) -> anyhow::Result<Track> {
     let platform = if track.source_platform.trim().is_empty() {
         "qq"
@@ -557,18 +688,54 @@ async fn resolve_playable_track(
             track.title
         );
     }
-    let client = client.context("QQ 音乐客户端不可用，无法匹配 Apple iTunes 曲目")?;
+    if let Some(matched) = match_itunes_qq_track(track, candidates) {
+        return Ok(matched);
+    }
     let query = format!("{} {}", track.title.trim(), track.artists.trim());
-    let page = client
-        .search_songs(None, &query, 0, 20)
-        .await
-        .with_context(|| format!("无法搜索与“{}”匹配的可播版本", track.title))?;
-    match_itunes_qq_track(track, &page.items).with_context(|| {
-        format!(
-            "未在 QQ 音乐找到与“{}”（{}）同名同歌手的可播版本，不会用其他曲目替代",
-            track.title, track.artists
-        )
-    })
+    let qq_detail = match client {
+        Some(client) => match client.search_songs(None, &query, 0, 20).await {
+            Ok(page) => match match_itunes_qq_track(track, &page.items) {
+                Some(matched) => return Ok(matched),
+                None => "QQ 音乐搜索结果中没有同名同歌手版本".to_owned(),
+            },
+            Err(error) => format!("QQ 音乐匿名搜索失败：{error:#}"),
+        },
+        None => "QQ 音乐客户端不可用，无法进行匿名搜索".to_owned(),
+    };
+    match search_netease_track(track).await {
+        Ok(Some(matched)) => Ok(matched),
+        Ok(None) => anyhow::bail!(
+            "未找到与“{}”（{}）同名同歌手的可播版本，不会用其他曲目替代（{}；网易云音乐公开搜索亦无同名同歌手版本）",
+            track.title,
+            track.artists,
+            qq_detail
+        ),
+        Err(error) => anyhow::bail!(
+            "未找到与“{}”（{}）同名同歌手的可播版本，不会用其他曲目替代（{}；网易云音乐公开搜索失败：{error:#}）",
+            track.title,
+            track.artists,
+            qq_detail
+        ),
+    }
+}
+
+fn format_script_failure(name: &str, reason: &str) -> String {
+    let reason = sanitize_log_text(reason);
+    let reason = reason.chars().take(180).collect::<String>();
+    format!("{name}：{reason}")
+}
+
+fn summarize_script_failures(failures: &[String]) -> String {
+    let mut summary = failures
+        .iter()
+        .take(2)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("；");
+    if failures.len() > 2 {
+        summary.push_str(&format!("；另有 {} 个音源失败", failures.len() - 2));
+    }
+    summary
 }
 
 // 只准备音源，不读取或修改界面状态；返回后仍由 GPUI 接收端检查播放版本。
@@ -579,6 +746,7 @@ async fn prepare_playback_stream(
     track: &Track,
     desired_quality: Quality,
     source_scripts: &[SourceScript],
+    candidates: &[Track],
     reused_options: Option<Vec<PlaybackOption>>,
     sender: &mpsc::Sender<PlaybackLoadEvent>,
 ) -> anyhow::Result<(PreparedStream, PlaybackLocation, Vec<Quality>)> {
@@ -587,16 +755,21 @@ async fn prepare_playback_stream(
     } else {
         track.source_platform.trim()
     };
+    let enabled_scripts = source_scripts
+        .iter()
+        .filter(|script| script.enabled)
+        .cloned()
+        .collect::<Vec<_>>();
     let playback_track = if platform == "qq" {
         track.clone()
     } else {
-        if platform == "itunes" && !source_scripts.iter().any(|script| script.enabled) {
+        if platform == "itunes" && enabled_scripts.is_empty() {
             anyhow::bail!(
-                "Apple iTunes 曲目“{}”需启用支持 QQ 音乐取链的 LX 三方音源后才能播放",
+                "Apple iTunes 曲目“{}”尚未启用支持取链的 LX 三方音源；请先启用音源或登录 QQ 音乐",
                 track.title
             );
         }
-        resolve_playable_track(client, track).await?
+        resolve_playable_track(client, track, candidates).await?
     };
     let mut qq_error = None;
     if platform == "qq" {
@@ -628,14 +801,54 @@ async fn prepare_playback_stream(
             (None, _) => {}
         }
     }
-    for script in source_scripts.iter().filter(|script| script.enabled) {
-        let script_playback = match fetch_playback(script, &playback_track, desired_quality).await {
+    if enabled_scripts.is_empty() {
+        if let Some(error) = qq_error {
+            return Err(error);
+        }
+        anyhow::bail!(
+            "未登录 QQ 音乐，且没有已启用的 LX 三方音源；请启用受支持的 LX 音源或登录 QQ 音乐"
+        );
+    }
+
+    let mut pending = enabled_scripts.into_iter();
+    let mut in_flight = FuturesUnordered::new();
+    let mut race_cancel = CancellationToken::new();
+    let mut failures = Vec::new();
+    loop {
+        while in_flight.len() < 2 {
+            let Some(script) = pending.next() else {
+                break;
+            };
+            let cancel = race_cancel.clone();
+            let script_name = script.name.clone();
+            let fetch_track = playback_track.clone();
+            in_flight.push(
+                async move {
+                    let result =
+                        fetch_playback_cancellable(&script, &fetch_track, desired_quality, cancel)
+                            .await;
+                    (script_name, result)
+                }
+                .boxed(),
+            );
+        }
+        let Some((script_name, result)) = in_flight.next().await else {
+            break;
+        };
+        let script_playback = match result {
             Ok(playback) => playback,
             Err(error) => {
-                log_script_error(script.name.as_str(), "取链", &error);
+                log_script_error(script_name.as_str(), "取链", &error);
+                failures.push(format_script_failure(
+                    script_name.as_str(),
+                    &format!("{error:#}"),
+                ));
                 continue;
             }
         };
+        // 已有音源取链成功，立即取消同批其他脚本，避免继续等待或重复下载。
+        race_cancel.cancel();
+        in_flight = FuturesUnordered::new();
         let option = PlaybackOption {
             quality: script_playback.quality,
             url: script_playback.url,
@@ -643,39 +856,50 @@ async fn prepare_playback_stream(
             encrypted: false,
             ekey: None,
         };
-        let stream = match prepare_playback_option(audio_cache, &option, track).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                log_script_error(script.name.as_str(), "音频流准备", &error);
-                continue;
+        match prepare_playback_option(audio_cache, &option, track).await {
+            Ok(stream) => {
+                let _ = sender
+                    .send(PlaybackLoadEvent::Options(
+                        script_playback.available_qualities.clone(),
+                    ))
+                    .await;
+                return Ok((
+                    stream,
+                    PlaybackLocation {
+                        track_mid: track.mid.clone(),
+                        quality: script_playback.quality,
+                        options: Vec::new(),
+                    },
+                    script_playback.available_qualities,
+                ));
             }
-        };
-        let _ = sender
-            .send(PlaybackLoadEvent::Options(
-                script_playback.available_qualities.clone(),
-            ))
-            .await;
-        return Ok((
-            stream,
-            PlaybackLocation {
-                track_mid: track.mid.clone(),
-                quality: script_playback.quality,
-                options: Vec::new(),
-            },
-            script_playback.available_qualities,
-        ));
+            Err(error) => {
+                log_script_error(script_name.as_str(), "音频流准备", &error);
+                failures.push(format_script_failure(
+                    script_name.as_str(),
+                    &format!("已取到链接，但音频流下载或解码失败：{error:#}"),
+                ));
+                race_cancel = CancellationToken::new();
+            }
+        }
     }
+
+    let summary = summarize_script_failures(&failures);
     if let Some(error) = qq_error {
-        return Err(error);
+        return Err(error.context(format!("已启用的 LX 音源回退也失败（{summary}）")));
     }
     if platform == "itunes" {
         anyhow::bail!(
-            "未能通过已启用的 LX 三方音源播放 Apple iTunes 曲目“{}”；请启用支持 QQ 音乐取链的 LX 音源后重试",
-            track.title
+            "Apple iTunes 曲目“{}”已匹配到可播放平台，但已启用的 {} 个 LX 音源均未能取链或下载音频（{}）；请更换可用音源或登录 QQ 音乐",
+            track.title,
+            failures.len(),
+            summary
         );
     }
     anyhow::bail!(
-        "未登录 QQ 音乐，且没有可用的已启用 LX 三方音源；请启用受支持的 LX 音源或登录 QQ 音乐"
+        "未登录 QQ 音乐，已启用的 {} 个 LX 音源未能取链或下载音频（{}）；请更换可用音源或登录 QQ 音乐",
+        failures.len(),
+        summary
     );
 }
 
@@ -686,6 +910,18 @@ impl Playback {
         resume_at: Duration,
         requested_quality: Option<Quality>,
         autoplay: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_playback_with_candidates(index, resume_at, requested_quality, autoplay, &[], cx);
+    }
+
+    pub(super) fn start_playback_with_candidates(
+        &mut self,
+        index: usize,
+        resume_at: Duration,
+        requested_quality: Option<Quality>,
+        autoplay: bool,
+        candidates: &[Track],
         cx: &mut Context<Self>,
     ) {
         let credential = self.account.read(cx).credential.clone();
@@ -801,6 +1037,7 @@ impl Playback {
         self.maybe_load_queue_recommendations(false, cx);
 
         let track_title = track.title.clone();
+        let candidate_tracks = candidates.to_vec();
         let (sender, mut receiver) = mpsc::channel(1);
         // 丢弃 Tokio JoinHandle 会让任务继续运行。即使界面已离开，缓存准备仍可完成；
         // 通道关闭只表示结果无人接收，不能因此改变已启动任务的执行路径。
@@ -813,6 +1050,7 @@ impl Playback {
                     &track,
                     desired_quality,
                     &source_scripts,
+                    &candidate_tracks,
                     reused_options,
                     &sender,
                 )

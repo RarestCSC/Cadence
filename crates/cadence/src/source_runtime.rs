@@ -30,15 +30,15 @@ use crate::source::{
 };
 
 const TRACK_SOURCE: &str = "tx";
-const SCRIPT_TIMEOUT: Duration = Duration::from_secs(30);
+const SCRIPT_TIMEOUT: Duration = Duration::from_secs(10);
 const SCRIPT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const SCRIPT_STACK_BYTES: usize = 512 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 16;
 const MAX_REQUEST_URL_BYTES: usize = 8 * 1024;
 const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024;
 const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
-const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
+const MAX_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 static LX_REQUEST_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_REQUESTS);
 static LX_HTTP_CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
@@ -118,12 +118,23 @@ pub(crate) fn sanitize_log_text(text: &str) -> String {
     output
 }
 
+#[allow(dead_code)]
 pub(crate) async fn fetch_playback(
     script: &SourceScript,
     track: &Track,
     desired_quality: Quality,
 ) -> Result<ScriptPlayback> {
+    fetch_playback_cancellable(script, track, desired_quality, CancellationToken::new()).await
+}
+
+pub(crate) async fn fetch_playback_cancellable(
+    script: &SourceScript,
+    track: &Track,
+    desired_quality: Quality,
+    cancel: CancellationToken,
+) -> Result<ScriptPlayback> {
     let script_name = script.name.as_str();
+    let source = track_source(track).to_owned();
     let deadline = Instant::now() + SCRIPT_TIMEOUT;
     let runtime = AsyncRuntime::new()
         .context("无法创建音源脚本运行时")
@@ -137,10 +148,12 @@ pub(crate) async fn fetch_playback(
         .await
         .context("无法创建音源脚本上下文")
         .map_err(|error| fail_stage(script_name, "运行时初始化", error))?;
-    let outcome = tokio::time::timeout(
-        SCRIPT_TIMEOUT,
-        context.async_with(async |ctx| -> Result<RawScriptPlayback> {
-            register_host_functions(&ctx, script_name)
+    let outcome = tokio::select! {
+        _ = cancel.cancelled() => return Err(anyhow!("音源脚本取链已取消")),
+        outcome = tokio::time::timeout(
+            SCRIPT_TIMEOUT,
+            context.async_with(async |ctx| -> Result<RawScriptPlayback> {
+            register_host_functions(&ctx, script_name, cancel.clone())
                 .map_err(|error| fail_stage(script_name, "环境初始化", error))?;
             ctx.eval::<(), _>(include_str!("source_runtime.js"))
                 .catch(&ctx)
@@ -179,8 +192,8 @@ pub(crate) async fn fetch_playback(
                 .context("脚本音源声明格式无效")
                 .map_err(|error| fail_stage(script_name, "inited 声明", error))?;
             let platform = platforms
-                .get(TRACK_SOURCE)
-                .with_context(|| format!("脚本未声明 {TRACK_SOURCE} 平台"));
+                .get(source.as_str())
+                .with_context(|| format!("脚本未声明 {source} 平台"));
             let platform =
                 platform.map_err(|error| fail_stage(script_name, "inited 声明", error))?;
             if !platform.actions.iter().any(|action| action == "musicUrl") {
@@ -206,14 +219,14 @@ pub(crate) async fn fetch_playback(
             let quality_name = lx_quality(quality)
                 .context("无法映射脚本音质")
                 .map_err(|error| fail_stage(script_name, "请求准备", error))?;
-            let music_info = lx_music_info(track).to_string();
+            let music_info = lx_music_info(track, &source).to_string();
             let fetch: Function = ctx
                 .globals()
                 .get("__lxFetch")
                 .map_err(|error| anyhow!("缺少取链入口：{error}"))
                 .map_err(|error| fail_stage(script_name, "请求 musicUrl", error))?;
             let promise: Promise = fetch
-                .call((TRACK_SOURCE, quality_name, music_info))
+                .call((source.as_str(), quality_name, music_info))
                 .catch(&ctx)
                 .map_err(|error| anyhow!("音源脚本取链失败：{error}"))
                 .map_err(|error| fail_stage(script_name, "请求 musicUrl", error))?;
@@ -243,9 +256,10 @@ pub(crate) async fn fetch_playback(
                 available_qualities,
             })
         }),
-    )
-    .await
-    .map_err(|_| fail_stage(script_name, "请求 musicUrl", anyhow!("音源脚本取链超时")))?;
+        ) => outcome,
+    };
+    let outcome = outcome
+        .map_err(|_| fail_stage(script_name, "请求 musicUrl", anyhow!("音源脚本取链超时")))?;
     let raw = outcome
         .map_err(|error| anyhow!("音源脚本任务异常：{error}"))
         .map_err(|error| fail_stage(script_name, "脚本执行", error))??;
@@ -259,25 +273,36 @@ pub(crate) async fn fetch_playback(
     })
 }
 
-fn register_host_functions<'js>(ctx: &Ctx<'js>, script_name: &str) -> Result<()> {
+fn register_host_functions<'js>(
+    ctx: &Ctx<'js>,
+    script_name: &str,
+    cancel: CancellationToken,
+) -> Result<()> {
     ctx.globals()
         .set("__lxScriptName", script_name.to_owned())?;
+    let sleep_cancel = cancel.clone();
     let sleep = Function::new(
         ctx.clone(),
         Async(move |ms: f64| {
+            let sleep_cancel = sleep_cancel.clone();
             let ms = if ms.is_finite() {
                 ms.clamp(0.0, 60_000.0)
             } else {
                 0.0
             };
             async move {
-                tokio::time::sleep(Duration::from_millis(ms.round() as u64)).await;
+                tokio::select! {
+                    _ = sleep_cancel.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(ms.round() as u64)) => {}
+                }
             }
         }),
     )?;
     ctx.globals().set("__lxSleep", sleep)?;
-    ctx.globals()
-        .set("__lxRequest", lx_request_function(ctx, script_name)?)?;
+    ctx.globals().set(
+        "__lxRequest",
+        lx_request_function(ctx, script_name, cancel)?,
+    )?;
     ctx.globals().set("__lxMd5", md5_function(ctx)?)?;
     ctx.globals()
         .set("__lxAesEncrypt", aes_function(ctx, false)?)?;
@@ -288,12 +313,16 @@ fn register_host_functions<'js>(ctx: &Ctx<'js>, script_name: &str) -> Result<()>
     Ok(())
 }
 
-fn lx_request_function<'js>(ctx: &Ctx<'js>, script_name: &str) -> JsResult<Function<'js>> {
+fn lx_request_function<'js>(
+    ctx: &Ctx<'js>,
+    script_name: &str,
+    parent_cancel: CancellationToken,
+) -> JsResult<Function<'js>> {
     let script_name = script_name.to_owned();
     Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, url: String, options: String| -> JsResult<Object<'js>> {
-            let cancel = CancellationToken::new();
+            let cancel = parent_cancel.child_token();
             let future_cancel = cancel.clone();
             let script_name = script_name.clone();
             let future = async move {
@@ -611,7 +640,7 @@ fn lx_client() -> Result<&'static Client> {
                 }
             }))
             .dns_resolver(Arc::new(PublicDns))
-            .connect_timeout(Duration::from_secs(8))
+            .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(|error| error.to_string())
     });
@@ -733,7 +762,16 @@ fn declared_qualities(declared: &[String]) -> Vec<Quality> {
     qualities
 }
 
-fn lx_music_info(track: &Track) -> Value {
+fn track_source(track: &Track) -> &str {
+    let platform = track.source_platform.trim();
+    if platform.is_empty() || platform == "qq" {
+        TRACK_SOURCE
+    } else {
+        platform
+    }
+}
+
+fn lx_music_info(track: &Track, source: &str) -> Value {
     let mut types = Map::new();
     for (quality, size) in [
         ("128k", track.standard_size_bytes),
@@ -747,13 +785,13 @@ fn lx_music_info(track: &Track) -> Value {
             types.insert(quality.to_owned(), json!({ "size": size }));
         }
     }
-    json!({
-        "source": TRACK_SOURCE,
+    let mut info = json!({
+        "source": source,
         "songmid": track.mid,
         "mid": track.mid,
         "media_mid": track.media_mid,
         "strMediaMid": track.media_mid.as_deref().unwrap_or(&track.mid),
-        "songId": track.song_id,
+        "songId": track.song_id.or_else(|| track.mid.parse().ok()),
         "name": track.title,
         "title": track.title,
         "singer": track.artists,
@@ -765,7 +803,24 @@ fn lx_music_info(track: &Track) -> Value {
         "cover": track.cover_url,
         "img": track.cover_url,
         "_types": types,
-    })
+    });
+    if let Some(object) = info.as_object_mut() {
+        match source {
+            "wy" => {
+                object.insert("id".to_owned(), json!(track.mid));
+            }
+            "kg" => {
+                object.insert("hash".to_owned(), json!(track.mid));
+                object.insert("id".to_owned(), json!(track.mid));
+            }
+            "kw" => {
+                object.insert("rid".to_owned(), json!(track.mid));
+                object.insert("id".to_owned(), json!(track.mid));
+            }
+            _ => {}
+        }
+    }
+    info
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

@@ -407,13 +407,23 @@ impl BrowserView {
         let Some(resource) = self.search.resource.as_ref() else {
             return;
         };
-        let Some(track) = lock_resource(resource)
-            .results
-            .as_ref()
-            .and_then(|results| results.songs.items.get(index))
-            .cloned()
-        else {
-            return;
+        let (track, candidates): (std::sync::Arc<Track>, Vec<Track>) = {
+            let resource = lock_resource(resource);
+            let Some(results) = resource.results.as_ref() else {
+                return;
+            };
+            let Some(track) = results.songs.items.get(index).cloned() else {
+                return;
+            };
+            (
+                track,
+                results
+                    .songs
+                    .items
+                    .iter()
+                    .map(|track| track.as_ref().clone())
+                    .collect(),
+            )
         };
         if self
             .playback
@@ -448,7 +458,14 @@ impl BrowserView {
                 0
             };
             playback.state.queue_version = playback.state.queue_version.wrapping_add(1);
-            playback.start_playback(queue_index, Duration::ZERO, None, true, cx)
+            playback.start_playback_with_candidates(
+                queue_index,
+                Duration::ZERO,
+                None,
+                true,
+                &candidates,
+                cx,
+            )
         });
     }
 

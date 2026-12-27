@@ -255,7 +255,7 @@ impl PlayerControlsView {
             .and_then(|mid| tracks.iter().position(|track| track.mid == *mid));
         let open_scroll = scroll.clone();
         Popover::new("playback-queue")
-            .bg(cx.theme().background)
+            .appearance(false)
             .anchor(Anchor::BottomRight)
             .on_open_change(move |open, _, _| {
                 if *open && let Some(index) = current_index {
@@ -381,7 +381,7 @@ impl PlayerControlsView {
                         )
                         .into_any_element()
                 };
-                v_flex().w(px(320.)).gap_3().p_2().child(header).child(body)
+                v_flex().w(px(320.)).gap_3().p_3().child(header).child(body)
             })
             .into_any_element()
     }

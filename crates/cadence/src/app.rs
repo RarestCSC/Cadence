@@ -1441,7 +1441,7 @@ impl CadenceView {
             .justify_center()
             .overflow_hidden()
             .gap(px(2.))
-            .pb(px(8.))
+            .pb(px(12.))
             .child(
                 div()
                     .id("mini-lyric-active")
@@ -1686,8 +1686,6 @@ impl CadenceView {
                     .h(queue_height)
                     .flex_shrink_0()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(theme.border)
                     .p_1()
                     .child(body),
             )
@@ -1716,16 +1714,8 @@ impl CadenceView {
                     .child(lyrics_area),
             );
         let root = if let Some(panel) = queue_panel {
-            root.child(
-                div()
-                    .w_full()
-                    .h(px(MINI_QUEUE_GAP))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .child(div().w_full().h(px(1.)).bg(theme.border)),
-            )
-            .child(panel)
+            root.child(div().w_full().h(px(MINI_QUEUE_GAP)).flex_shrink_0())
+                .child(panel)
         } else {
             root
         };

@@ -215,6 +215,30 @@ fn progress_slider_state(value: f32) -> SliderState {
 }
 
 const PROGRESS_THUMB_RADIUS: Pixels = px(8.);
+const EDGE_TIME_LABEL_WIDTH: f32 = 64.;
+const HOVER_TIME_TOOLTIP_WIDTH: f32 = 64.;
+
+fn hover_label_visibility(fraction: f32, width: f32) -> (bool, bool) {
+    if width <= 0. {
+        return (true, true);
+    }
+    let fraction = fraction.clamp(0., 1.);
+    let (tooltip_left, tooltip_right) = if fraction <= 0.03 {
+        (0., HOVER_TIME_TOOLTIP_WIDTH)
+    } else if fraction >= 0.97 {
+        ((width - HOVER_TIME_TOOLTIP_WIDTH).max(0.), width)
+    } else {
+        let center = width * fraction;
+        (
+            center - HOVER_TIME_TOOLTIP_WIDTH / 2.,
+            center + HOVER_TIME_TOOLTIP_WIDTH / 2.,
+        )
+    };
+    let left_visible = tooltip_left >= EDGE_TIME_LABEL_WIDTH || tooltip_right <= 0.;
+    let right_visible =
+        tooltip_right <= (width - EDGE_TIME_LABEL_WIDTH).max(0.) || tooltip_left >= width;
+    (left_visible, right_visible)
+}
 
 pub(super) fn format_playback_time(duration: Duration) -> String {
     let seconds = duration.as_secs();
@@ -327,6 +351,7 @@ impl Render for PlaybackProgressView {
 
         let current_time = format_playback_time(self.position.min(duration));
         let total_time = format_playback_time(duration);
+        let slider_width = f32::from(self.slider.read(cx).bounds().size.width);
         div()
             .id("player-progress")
             .absolute()
@@ -357,6 +382,8 @@ impl Render for PlaybackProgressView {
             })
             .child(control)
             .when_some(hover_fraction, |layer, fraction| {
+                let (show_left_label, show_right_label) =
+                    hover_label_visibility(fraction, slider_width);
                 let tooltip = div()
                     .absolute()
                     .top(px(-36.))
@@ -391,30 +418,34 @@ impl Render for PlaybackProgressView {
                         .right_0()
                         .h(px(20.))
                         .opacity(hover_opacity)
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(-27.))
-                                .left_0()
-                                .w(px(64.))
-                                .text_center()
-                                .font(monospace_font.clone())
-                                .text_xs()
-                                .text_color(edge_time_color)
-                                .child(current_time),
-                        )
-                        .child(
-                            div()
-                                .absolute()
-                                .top(px(-27.))
-                                .right_0()
-                                .w(px(64.))
-                                .text_center()
-                                .font(monospace_font.clone())
-                                .text_xs()
-                                .text_color(edge_time_color)
-                                .child(total_time),
-                        )
+                        .when(show_left_label, |layer| {
+                            layer.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-27.))
+                                    .left_0()
+                                    .w(px(64.))
+                                    .text_center()
+                                    .font(monospace_font.clone())
+                                    .text_xs()
+                                    .text_color(edge_time_color)
+                                    .child(current_time),
+                            )
+                        })
+                        .when(show_right_label, |layer| {
+                            layer.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-27.))
+                                    .right_0()
+                                    .w(px(64.))
+                                    .text_center()
+                                    .font(monospace_font.clone())
+                                    .text_xs()
+                                    .text_color(edge_time_color)
+                                    .child(total_time),
+                            )
+                        })
                         .child(tooltip),
                 )
             })
@@ -431,7 +462,7 @@ mod tests {
     use gpui::{AppContext as _, MouseButton, TestAppContext, font, point, px};
     use gpui_component::{ActiveTheme as _, slider::SliderEvent};
 
-    use super::{PlaybackProgressView, ProgressInput, SeekTo};
+    use super::{PlaybackProgressView, ProgressInput, SeekTo, hover_label_visibility};
     use crate::settings::FrameRate;
 
     #[gpui::test]
@@ -538,5 +569,14 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn test_hover_tooltip_hides_covered_edge_labels() {
+        assert_eq!(hover_label_visibility(0.01, 400.), (false, true));
+        assert_eq!(hover_label_visibility(0.5, 400.), (true, true));
+        assert_eq!(hover_label_visibility(0.99, 400.), (true, false));
+        assert_eq!(hover_label_visibility(0.5, 120.), (false, false));
+        assert_eq!(hover_label_visibility(0.5, 0.), (true, true));
     }
 }
