@@ -28,6 +28,7 @@ pub struct ProtocolClient {
     client: Client,
     cdn: Arc<RwLock<CdnCache>>,
     cdn_refresh: Arc<Mutex<()>>,
+    anonymous_guid: String,
 }
 
 impl ProtocolClient {
@@ -49,7 +50,21 @@ impl ProtocolClient {
             client,
             cdn: Arc::new(RwLock::new(cdn_cache.normalized())),
             cdn_refresh: Arc::default(),
+            anonymous_guid: crate::account::new_client_guid(),
         })
+    }
+
+    /// 使用安装级设备标识发送匿名请求，与登录态设备标识保持一致。
+    pub fn with_anonymous_guid(mut self, guid: impl Into<String>) -> Self {
+        let guid = guid.into();
+        if !guid.trim().is_empty() {
+            self.anonymous_guid = guid.trim().to_owned();
+        }
+        self
+    }
+
+    pub(super) fn anonymous_guid(&self) -> &str {
+        &self.anonymous_guid
     }
 
     async fn call(

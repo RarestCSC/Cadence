@@ -28,6 +28,7 @@ use super::playback_sync::{duration_micros, mpris_track_id};
 use super::playlists::PlaylistPageKey;
 use super::preferences::Preferences;
 use super::queue::PlaybackQueue;
+use super::search_provider::strict_recording_match;
 use crate::singleflight::SingleFlight;
 #[cfg(target_os = "linux")]
 use crate::{inhibit::InhibitHandle, mpris::MprisHandle};
@@ -521,6 +522,55 @@ async fn prepare_qq_playback_stream(
     ))
 }
 
+fn match_itunes_qq_track(itunes: &Track, candidates: &[Track]) -> Option<Track> {
+    candidates
+        .iter()
+        .filter(|candidate| {
+            let platform = candidate.source_platform.trim();
+            platform.is_empty() || platform == "qq"
+        })
+        .filter(|candidate| strict_recording_match(itunes, candidate))
+        .min_by_key(|candidate| itunes.duration_seconds.abs_diff(candidate.duration_seconds))
+        .cloned()
+}
+
+async fn resolve_playable_track(
+    client: Option<&ProtocolClient>,
+    track: &Track,
+) -> anyhow::Result<Track> {
+    let platform = if track.source_platform.trim().is_empty() {
+        "qq"
+    } else {
+        track.source_platform.trim()
+    };
+    if platform == "qq" {
+        return Ok(track.clone());
+    }
+    if platform != "itunes" {
+        let label = if track.source_label.trim().is_empty() {
+            platform
+        } else {
+            track.source_label.trim()
+        };
+        anyhow::bail!(
+            "“{}”来自 {label} 目录，仅保存歌单引用与元数据，尚未接入可验证的播放音源；不会下载音频或同名替换",
+            track.title
+        );
+    }
+    let client = client.context("QQ 音乐客户端不可用，无法匹配 Apple iTunes 曲目")?;
+    let query = format!("{} {}", track.title.trim(), track.artists.trim());
+    let page = client
+        .search_songs(None, &query, 0, 20)
+        .await
+        .with_context(|| format!("无法搜索与“{}”匹配的可播版本", track.title))?;
+    match_itunes_qq_track(track, &page.items).with_context(|| {
+        format!(
+            "未在 QQ 音乐找到与“{}”（{}）同名同歌手的可播版本，不会用其他曲目替代",
+            track.title, track.artists
+        )
+    })
+}
+
 // 只准备音源，不读取或修改界面状态；返回后仍由 GPUI 接收端检查播放版本。
 async fn prepare_playback_stream(
     audio_cache: &AudioCache,
@@ -537,47 +587,49 @@ async fn prepare_playback_stream(
     } else {
         track.source_platform.trim()
     };
-    if platform != "qq" {
-        let label = if track.source_label.trim().is_empty() {
-            platform
-        } else {
-            track.source_label.trim()
-        };
-        anyhow::bail!(
-            "“{}”来自 {label} 目录，仅保存歌单引用与元数据，尚未接入可验证的播放音源；不会下载音频或同名替换",
-            track.title
-        );
-    }
+    let playback_track = if platform == "qq" {
+        track.clone()
+    } else {
+        if platform == "itunes" && !source_scripts.iter().any(|script| script.enabled) {
+            anyhow::bail!(
+                "Apple iTunes 曲目“{}”需启用支持 QQ 音乐取链的 LX 三方音源后才能播放",
+                track.title
+            );
+        }
+        resolve_playable_track(client, track).await?
+    };
     let mut qq_error = None;
-    match (credential, client) {
-        (Some(credential), Some(client)) => {
-            match prepare_qq_playback_stream(
-                audio_cache,
-                client,
-                credential,
-                track,
-                desired_quality,
-                reused_options,
-                sender,
-            )
-            .await
-            {
-                Ok(result) => return Ok(result),
-                Err(error) => {
-                    qq_error = Some(error);
-                    let _ = sender.send(PlaybackLoadEvent::Options(Vec::new())).await;
+    if platform == "qq" {
+        match (credential, client) {
+            (Some(credential), Some(client)) => {
+                match prepare_qq_playback_stream(
+                    audio_cache,
+                    client,
+                    credential,
+                    &playback_track,
+                    desired_quality,
+                    reused_options,
+                    sender,
+                )
+                .await
+                {
+                    Ok(result) => return Ok(result),
+                    Err(error) => {
+                        qq_error = Some(error);
+                        let _ = sender.send(PlaybackLoadEvent::Options(Vec::new())).await;
+                    }
                 }
             }
+            (Some(_), None) => {
+                qq_error = Some(anyhow::anyhow!(
+                    "QQ 音乐客户端不可用，无法回退到 QQ 音乐播放"
+                ));
+            }
+            (None, _) => {}
         }
-        (Some(_), None) => {
-            qq_error = Some(anyhow::anyhow!(
-                "QQ 音乐客户端不可用，无法回退到 QQ 音乐播放"
-            ));
-        }
-        (None, _) => {}
     }
     for script in source_scripts.iter().filter(|script| script.enabled) {
-        let script_playback = match fetch_playback(script, track, desired_quality).await {
+        let script_playback = match fetch_playback(script, &playback_track, desired_quality).await {
             Ok(playback) => playback,
             Err(error) => {
                 log_script_error(script.name.as_str(), "取链", &error);
@@ -615,6 +667,12 @@ async fn prepare_playback_stream(
     }
     if let Some(error) = qq_error {
         return Err(error);
+    }
+    if platform == "itunes" {
+        anyhow::bail!(
+            "未能通过已启用的 LX 三方音源播放 Apple iTunes 曲目“{}”；请启用支持 QQ 音乐取链的 LX 音源后重试",
+            track.title
+        );
     }
     anyhow::bail!(
         "未登录 QQ 音乐，且没有可用的已启用 LX 三方音源；请启用受支持的 LX 音源或登录 QQ 音乐"
@@ -656,7 +714,7 @@ impl Playback {
         } else {
             track.source_platform.trim()
         };
-        if platform != "qq" {
+        if platform != "qq" && platform != "itunes" {
             let label = if track.source_label.trim().is_empty() {
                 platform
             } else {
@@ -1096,5 +1154,49 @@ impl Playback {
                 .unwrap_or(self.state.position)
         };
         self.start_playback(index, resume_at, Some(quality), autoplay, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn track(platform: &str, mid: &str, title: &str, artists: &str, duration: u64) -> Track {
+        Track {
+            source_platform: platform.to_owned(),
+            source_label: platform.to_owned(),
+            alternatives: Vec::new(),
+            song_id: None,
+            song_type: 0,
+            mid: mid.to_owned(),
+            media_mid: None,
+            standard_size_bytes: None,
+            high_size_bytes: None,
+            lossless_size_bytes: None,
+            hi_res_size_bytes: None,
+            atmos_stereo_size_bytes: None,
+            atmos_surround_size_bytes: None,
+            master_size_bytes: None,
+            title: title.to_owned(),
+            artists: artists.to_owned(),
+            artist_details: Vec::new(),
+            album: String::new(),
+            album_mid: String::new(),
+            cover_url: None,
+            duration_seconds: duration,
+        }
+    }
+
+    #[test]
+    fn test_itunes_qq_match_requires_same_title_artist_and_version() {
+        let itunes = track("itunes", "itunes:1", "黑色幽默", "周杰伦", 283);
+        let candidates = vec![
+            track("qq", "qq-other-artist", "黑色幽默", "其他歌手", 283),
+            track("qq", "qq-live", "黑色幽默 (Live)", "周杰伦", 283),
+            track("qq", "qq-duration", "黑色幽默", "周杰伦", 200),
+            track("qq", "qq-match", "黑色幽默", "周杰伦", 284),
+        ];
+        let matched = match_itunes_qq_track(&itunes, &candidates).unwrap();
+        assert_eq!(matched.mid, "qq-match");
     }
 }

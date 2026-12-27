@@ -264,7 +264,9 @@ impl CadenceView {
                 Default::default()
             }
         };
-        let protocol_client = match ProtocolClient::new_with_cdn_cache(cdn_cache) {
+        let protocol_client = match ProtocolClient::new_with_cdn_cache(cdn_cache)
+            .map(|client| client.with_anonymous_guid(settings.client_guid.clone()))
+        {
             Ok(client) => Some(client),
             Err(error) => {
                 initial_errors.push(format!("QQ 音乐客户端初始化失败：{error:#}"));

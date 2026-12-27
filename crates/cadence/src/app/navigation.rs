@@ -323,7 +323,9 @@ impl SearchResource {
         if context.has_itunes() {
             let message = match &itunes_error {
                 Some(error) => error.clone(),
-                None => format!("目录返回 {itunes_count} 首曲目（仅目录信息，不提供音频）"),
+                None => format!(
+                    "目录返回 {itunes_count} 首曲目（播放时通过 LX 音源匹配同名同歌手 QQ 曲目取链）"
+                ),
             };
             self.set_source_status(SearchSourceStatus {
                 provider: super::search_provider::SearchProvider::Itunes,

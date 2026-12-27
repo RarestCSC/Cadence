@@ -11,7 +11,7 @@ use super::library::{
 };
 use super::response::{find_array_recursively, integer_field, string_field};
 use super::{ProtocolClient, is_credential_rejection_code};
-use crate::account::{CredentialError, new_client_guid};
+use crate::account::CredentialError;
 use crate::{
     CredentialSession, SearchAlbum, SearchArtist, SearchPage, SearchResults, Track, UserPlaylist,
     UserPlaylistId,
@@ -164,33 +164,52 @@ impl ProtocolClient {
     ) -> Result<Value> {
         let limit = limit.clamp(1, 50);
         let page = offset / limit + 1;
-        let param = json!({
-            "grp": 0,
-            "num_per_page": limit,
-            "page_num": page,
-            "query": query.trim(),
-            "search_type": search_type,
-            "searchid": get_search_id(),
-        });
+        let param = || {
+            json!({
+                "grp": 0,
+                "num_per_page": limit,
+                "page_num": page,
+                "query": query.trim(),
+                "search_type": search_type,
+                "searchid": get_search_id(),
+            })
+        };
         let request = match credential {
             Some(credential) => {
                 self.call(
                     "music.search.SearchCgiService",
                     "DoSearchForQQMusicDesktop",
-                    param,
+                    param(),
                     credential,
                     None,
                 )
                 .await
             }
             None => {
-                self.call_anonymous(
-                    "music.search.SearchCgiService",
-                    "DoSearchForQQMusicDesktop",
-                    param,
-                    &new_client_guid(),
-                )
-                .await
+                // QQ 匿名搜索在短时间内连续请求时会返回业务码 2001（风控/限频），
+                // 换一个 searchid 短暂退避后重试一次，避免游客搜索直接退化成仅目录结果。
+                let mut attempts = 0;
+                loop {
+                    let result = self
+                        .call_anonymous(
+                            "music.search.SearchCgiService",
+                            "DoSearchForQQMusicDesktop",
+                            param(),
+                            self.anonymous_guid(),
+                        )
+                        .await;
+                    if attempts < 1
+                        && result
+                            .as_ref()
+                            .err()
+                            .is_some_and(|error| error.to_string().contains("错误码 2001"))
+                    {
+                        attempts += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                        continue;
+                    }
+                    break result;
+                }
             }
         };
         request.with_context(|| format!("无法搜索 QQ 音乐中的“{}”", query.trim()))

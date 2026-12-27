@@ -409,7 +409,7 @@ fn version_markers(track: &Track) -> BTreeSet<&'static str> {
     markers
 }
 
-fn strict_recording_match(left: &Track, right: &Track) -> bool {
+pub(super) fn strict_recording_match(left: &Track, right: &Track) -> bool {
     let left_title = normalize_title(&left.title);
     let right_title = normalize_title(&right.title);
     if left_title.is_empty() || left_title != right_title {

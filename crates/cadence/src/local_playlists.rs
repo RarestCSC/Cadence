@@ -51,7 +51,7 @@ impl LocalTrack {
         } else {
             track.source_label.clone()
         };
-        let unplayable_reason = (platform != "qq").then(|| {
+        let unplayable_reason = (!matches!(platform, "qq" | "itunes")).then(|| {
             format!(
                 "该曲目仅保存了 {source_label} 目录引用，尚未接入可验证的播放音源，不会下载音频"
             )
@@ -104,11 +104,12 @@ impl LocalTrack {
 
     pub fn from_transfer_track(track: &TransferTrack) -> Self {
         let source_label = platform_label(&track.reference.platform_id).to_owned();
-        let unplayable_reason = (track.reference.platform_id.as_str() != "qq").then(|| {
-            format!(
-                "该曲目仅保存了 {source_label} 目录引用，尚未接入可验证的播放音源，不会下载音频"
-            )
-        });
+        let unplayable_reason = (!matches!(track.reference.platform_id.as_str(), "qq" | "itunes"))
+            .then(|| {
+                format!(
+                    "该曲目仅保存了 {source_label} 目录引用，尚未接入可验证的播放音源，不会下载音频"
+                )
+            });
         Self {
             reference: PlatformTrackRef {
                 platform_id: track.reference.platform_id.clone(),
