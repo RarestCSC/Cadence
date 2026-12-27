@@ -440,77 +440,15 @@ enum PlaybackLoadEvent {
 }
 
 // 只准备音源，不读取或修改界面状态；返回后仍由 GPUI 接收端检查播放版本。
-async fn prepare_playback_stream(
+async fn prepare_qq_playback_stream(
     audio_cache: &AudioCache,
-    client: Option<&ProtocolClient>,
-    credential: Option<&CredentialSession>,
+    client: &ProtocolClient,
+    credential: &CredentialSession,
     track: &Track,
     desired_quality: Quality,
-    source_scripts: &[SourceScript],
     reused_options: Option<Vec<PlaybackOption>>,
     sender: &mpsc::Sender<PlaybackLoadEvent>,
 ) -> anyhow::Result<(PreparedStream, PlaybackLocation, Vec<Quality>)> {
-    let platform = if track.source_platform.trim().is_empty() {
-        "qq"
-    } else {
-        track.source_platform.trim()
-    };
-    if platform != "qq" {
-        let label = if track.source_label.trim().is_empty() {
-            platform
-        } else {
-            track.source_label.trim()
-        };
-        anyhow::bail!(
-            "“{}”来自 {label} 目录，仅保存歌单引用与元数据，尚未接入可验证的播放音源；不会下载音频或同名替换",
-            track.title
-        );
-    }
-    for script in source_scripts.iter().filter(|script| script.enabled) {
-        let script_playback = match fetch_playback(script, track, desired_quality).await {
-            Ok(playback) => playback,
-            Err(error) => {
-                log_script_error(script.name.as_str(), "取链", &error);
-                continue;
-            }
-        };
-        let option = PlaybackOption {
-            quality: script_playback.quality,
-            url: script_playback.url,
-            fallback_urls: Vec::new(),
-            encrypted: false,
-            ekey: None,
-        };
-        let stream = match prepare_playback_option(audio_cache, &option, track).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                log_script_error(script.name.as_str(), "音频流准备", &error);
-                continue;
-            }
-        };
-        let _ = sender
-            .send(PlaybackLoadEvent::Options(
-                script_playback.available_qualities.clone(),
-            ))
-            .await;
-        return Ok((
-            stream,
-            PlaybackLocation {
-                track_mid: track.mid.clone(),
-                quality: script_playback.quality,
-                options: Vec::new(),
-            },
-            script_playback.available_qualities,
-        ));
-    }
-    let Some(credential) = credential else {
-        anyhow::bail!(
-            "未登录 QQ 音乐，且没有可用的已启用 LX 三方音源；请启用受支持的 LX 音源或登录 QQ 音乐"
-        );
-    };
-    let Some(client) = client else {
-        anyhow::bail!("QQ 音乐客户端不可用，无法回退到 QQ 音乐播放");
-    };
     // 旧地址可能已过期；复用失败后重新解析音源，再尝试当前可用的音质。
     let reused_stream = if let Some(options) = reused_options
         && let Some(option) = options
@@ -581,6 +519,106 @@ async fn prepare_playback_stream(
         },
         available_qualities,
     ))
+}
+
+// 只准备音源，不读取或修改界面状态；返回后仍由 GPUI 接收端检查播放版本。
+async fn prepare_playback_stream(
+    audio_cache: &AudioCache,
+    client: Option<&ProtocolClient>,
+    credential: Option<&CredentialSession>,
+    track: &Track,
+    desired_quality: Quality,
+    source_scripts: &[SourceScript],
+    reused_options: Option<Vec<PlaybackOption>>,
+    sender: &mpsc::Sender<PlaybackLoadEvent>,
+) -> anyhow::Result<(PreparedStream, PlaybackLocation, Vec<Quality>)> {
+    let platform = if track.source_platform.trim().is_empty() {
+        "qq"
+    } else {
+        track.source_platform.trim()
+    };
+    if platform != "qq" {
+        let label = if track.source_label.trim().is_empty() {
+            platform
+        } else {
+            track.source_label.trim()
+        };
+        anyhow::bail!(
+            "“{}”来自 {label} 目录，仅保存歌单引用与元数据，尚未接入可验证的播放音源；不会下载音频或同名替换",
+            track.title
+        );
+    }
+    let mut qq_error = None;
+    match (credential, client) {
+        (Some(credential), Some(client)) => {
+            match prepare_qq_playback_stream(
+                audio_cache,
+                client,
+                credential,
+                track,
+                desired_quality,
+                reused_options,
+                sender,
+            )
+            .await
+            {
+                Ok(result) => return Ok(result),
+                Err(error) => {
+                    qq_error = Some(error);
+                    let _ = sender.send(PlaybackLoadEvent::Options(Vec::new())).await;
+                }
+            }
+        }
+        (Some(_), None) => {
+            qq_error = Some(anyhow::anyhow!(
+                "QQ 音乐客户端不可用，无法回退到 QQ 音乐播放"
+            ));
+        }
+        (None, _) => {}
+    }
+    for script in source_scripts.iter().filter(|script| script.enabled) {
+        let script_playback = match fetch_playback(script, track, desired_quality).await {
+            Ok(playback) => playback,
+            Err(error) => {
+                log_script_error(script.name.as_str(), "取链", &error);
+                continue;
+            }
+        };
+        let option = PlaybackOption {
+            quality: script_playback.quality,
+            url: script_playback.url,
+            fallback_urls: Vec::new(),
+            encrypted: false,
+            ekey: None,
+        };
+        let stream = match prepare_playback_option(audio_cache, &option, track).await {
+            Ok(stream) => stream,
+            Err(error) => {
+                log_script_error(script.name.as_str(), "音频流准备", &error);
+                continue;
+            }
+        };
+        let _ = sender
+            .send(PlaybackLoadEvent::Options(
+                script_playback.available_qualities.clone(),
+            ))
+            .await;
+        return Ok((
+            stream,
+            PlaybackLocation {
+                track_mid: track.mid.clone(),
+                quality: script_playback.quality,
+                options: Vec::new(),
+            },
+            script_playback.available_qualities,
+        ));
+    }
+    if let Some(error) = qq_error {
+        return Err(error);
+    }
+    anyhow::bail!(
+        "未登录 QQ 音乐，且没有可用的已启用 LX 三方音源；请启用受支持的 LX 音源或登录 QQ 音乐"
+    );
 }
 
 impl Playback {

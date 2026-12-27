@@ -1439,6 +1439,7 @@ impl CadenceView {
             .justify_center()
             .overflow_hidden()
             .gap(px(2.))
+            .pb(px(8.))
             .child(
                 div()
                     .id("mini-lyric-active")
@@ -1685,7 +1686,6 @@ impl CadenceView {
                     .rounded(px(8.))
                     .border_1()
                     .border_color(theme.border)
-                    .bg(theme.group_box)
                     .p_1()
                     .child(body),
             )

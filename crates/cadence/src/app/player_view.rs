@@ -254,9 +254,8 @@ impl PlayerControlsView {
             .as_ref()
             .and_then(|mid| tracks.iter().position(|track| track.mid == *mid));
         let open_scroll = scroll.clone();
-        let popover_bg = cx.theme().popover;
         Popover::new("playback-queue")
-            .bg(popover_bg.alpha(0.96))
+            .bg(cx.theme().background)
             .anchor(Anchor::BottomRight)
             .on_open_change(move |open, _, _| {
                 if *open && let Some(index) = current_index {
@@ -746,9 +745,9 @@ impl Render for PlayerControlsView {
                     .w(if narrow {
                         px(44.)
                     } else if compact {
-                        px(220.)
+                        px(310.)
                     } else {
-                        px(300.)
+                        px(360.)
                     })
                     .flex_shrink_0()
                     .justify_end()
@@ -785,9 +784,9 @@ impl Render for PlayerControlsView {
                                     ),
                             )
                             .child(Slider::new(&self.volume_slider).w(if compact {
-                                px(82.)
+                                px(100.)
                             } else {
-                                px(118.)
+                                px(150.)
                             }))
                     })
                     .child(queue),
