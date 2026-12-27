@@ -793,9 +793,9 @@ impl Render for PlayerControlsView {
                                     ),
                             )
                             .child(Slider::new(&self.volume_slider).w(if compact {
-                                px(100.)
+                                px(80.)
                             } else {
-                                px(150.)
+                                px(120.)
                             }))
                     })
                     .child(queue),

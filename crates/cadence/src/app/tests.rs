@@ -1488,6 +1488,34 @@ fn test_space_on_focused_queue_button_toggles_once(cx: &mut TestAppContext) {
 }
 
 #[test]
+fn test_mini_lyrics_fit_and_keep_position_when_queue_opens() {
+    use super::mini_lyric_layout;
+
+    let rem = px(16.);
+    let collapsed = mini_lyric_layout(px(132.), px(132.), rem, true);
+    assert!(collapsed.mounted);
+    assert!(collapsed.show_secondary);
+    assert_eq!(collapsed.active_line_height, px(23.));
+    assert_eq!(collapsed.secondary_line_height, px(19.));
+
+    let expanded = mini_lyric_layout(px(312.), px(132.), rem, true);
+    assert!(expanded.mounted);
+    assert!(expanded.show_secondary);
+    assert_eq!(expanded.active_line_height, collapsed.active_line_height);
+    assert_eq!(
+        expanded.secondary_line_height,
+        collapsed.secondary_line_height
+    );
+
+    let short = mini_lyric_layout(px(112.), px(112.), rem, true);
+    assert!(short.mounted);
+    assert!(!short.show_secondary);
+
+    let tiny = mini_lyric_layout(px(40.), px(40.), rem, true);
+    assert!(!tiny.mounted);
+}
+
+#[test]
 fn test_window_size_persistence_ignores_mini_and_unconfirmed_restore() {
     use super::window_size_for_persistence;
 

@@ -37,7 +37,7 @@ use gpui::{prelude::*, *};
 use gpui_base::motion::{Transition, transition};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, StyledExt as _, Theme, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     notification::{Notification, NotificationList},
     v_flex,
@@ -61,6 +61,7 @@ use crate::cache::{AudioCache, audio_cache_limit_bytes};
 use crate::design::AppFonts;
 use crate::http::CachedImageCache;
 use crate::icons::{MediaIcon, media_icon, media_icon_hsla};
+use crate::library::format_duration;
 use crate::lyrics_cache::LyricDiskCache;
 use crate::player::AudioPlayer;
 use crate::settings::{
@@ -83,7 +84,51 @@ const MINI_QUEUE_USEFUL_HEIGHT: f32 = 56.;
 const MINI_BOTTOM_PADDING: f32 = 8.;
 const MINI_VERTICAL_PADDING: f32 = MINI_BOTTOM_PADDING * 2.;
 const MINI_LYRIC_LINE_HEIGHT: f32 = 1.618_034;
+const MINI_LYRIC_BOTTOM_SAFETY: f32 = 20.;
 const MINI_TRANSITION_TIMEOUT: Duration = Duration::from_millis(600);
+
+struct MiniLyricLayout {
+    active_line_height: Pixels,
+    secondary_line_height: Pixels,
+    show_secondary: bool,
+    mounted: bool,
+}
+
+fn mini_player_height(viewport_height: Pixels, collapsed_height: Pixels) -> Pixels {
+    let height = collapsed_height
+        .min(px(MINI_WINDOW_HEIGHT))
+        .min(viewport_height)
+        .max(px(0.));
+    (height - px(MINI_VERTICAL_PADDING)).max(px(0.))
+}
+
+fn mini_lyric_layout(
+    viewport_height: Pixels,
+    collapsed_height: Pixels,
+    rem_size: Pixels,
+    has_secondary: bool,
+) -> MiniLyricLayout {
+    let active_line_height = (rem_size * 0.875 * MINI_LYRIC_LINE_HEIGHT).round();
+    let secondary_line_height = (rem_size * 0.75 * MINI_LYRIC_LINE_HEIGHT).round();
+    let available = (mini_player_height(viewport_height, collapsed_height)
+        - px(40. + 4.)
+        - px(MINI_LYRIC_BOTTOM_SAFETY))
+    .max(px(0.));
+    let two_line_height = active_line_height + px(2.) + secondary_line_height;
+    let (show_secondary, mounted) = if has_secondary && two_line_height <= available {
+        (true, true)
+    } else if active_line_height <= available {
+        (false, true)
+    } else {
+        (false, false)
+    };
+    MiniLyricLayout {
+        active_line_height,
+        secondary_line_height,
+        show_secondary,
+        mounted,
+    }
+}
 
 fn window_is_floating(window: &Window) -> bool {
     matches!(window.window_bounds(), WindowBounds::Windowed(_))
@@ -1146,13 +1191,13 @@ impl CadenceView {
     }
 
     fn mini_queue_available_height(&self, window: &Window) -> Pixels {
-        let padding = px(MINI_VERTICAL_PADDING);
-        let inner = (window.viewport_size().height - padding).max(px(0.));
-        let base_height = self
+        let viewport_height = window.viewport_size().height;
+        let collapsed_height = self
             .mini_collapsed_size
             .map_or(px(MINI_WINDOW_HEIGHT), |size| size.height);
-        let player_height = (base_height - padding).max(px(0.)).min(inner);
-        (inner - player_height - px(MINI_QUEUE_GAP)).max(px(0.))
+        let player_height = mini_player_height(viewport_height, collapsed_height);
+        (viewport_height - px(MINI_VERTICAL_PADDING) - player_height - px(MINI_QUEUE_GAP))
+            .max(px(0.))
     }
 
     fn collapse_mini_queue(&mut self, window: &mut Window, cx: &mut Context<Self>, prompt: bool) {
@@ -1247,19 +1292,13 @@ impl CadenceView {
     fn render_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let client_decorations = matches!(window.window_decorations(), Decorations::Client { .. });
-        let vertical_padding = MINI_VERTICAL_PADDING;
-        let inner_height = (window.viewport_size().height - px(vertical_padding)).max(px(0.));
+        let viewport_height = window.viewport_size().height;
         let collapsed_height = self
             .mini_collapsed_size
             .map_or(px(MINI_WINDOW_HEIGHT), |size| size.height);
-        let player_target_height = (collapsed_height - px(vertical_padding)).max(px(0.));
-        let player_height = if self.mini_queue_expanded {
-            player_target_height.min(inner_height)
-        } else {
-            inner_height
-        };
+        let player_height = mini_player_height(viewport_height, collapsed_height);
         let queue_height = if self.mini_queue_expanded {
-            (inner_height - player_height - px(MINI_QUEUE_GAP))
+            (viewport_height - px(MINI_VERTICAL_PADDING) - player_height - px(MINI_QUEUE_GAP))
                 .max(px(0.))
                 .min(px(MINI_QUEUE_PANEL_HEIGHT))
         } else {
@@ -1363,7 +1402,7 @@ impl CadenceView {
         let icon_accent = palette.primary;
         let primary_foreground = palette.primary_foreground;
         let muted = theme.muted_foreground;
-        let active_row_bg = theme.muted;
+        let secondary_foreground = theme.secondary_foreground;
         let queue_hover_bg = theme.muted.opacity(0.6);
         let queue_focus_bg = theme.muted;
 
@@ -1435,35 +1474,13 @@ impl CadenceView {
             );
 
         let rem_size = window.rem_size();
-        let active_line_height = (rem_size * 0.875 * MINI_LYRIC_LINE_HEIGHT).round();
-        let secondary_line_height = (rem_size * 0.75 * MINI_LYRIC_LINE_HEIGHT).round();
+        let lyric_layout = mini_lyric_layout(
+            viewport_height,
+            collapsed_height,
+            rem_size,
+            lyric_secondary.is_some(),
+        );
         let lyric_gap = px(2.);
-        let play_button_bottom = px(MINI_BOTTOM_PADDING + 40.);
-        let lyric_slot_top = play_button_bottom + px(4.);
-        let lyric_slot_bottom = px(MINI_BOTTOM_PADDING) + player_height;
-        let target_bottom =
-            (px(MINI_VERTICAL_PADDING) + player_height).min(window.viewport_size().height);
-        let delta =
-            f32::from(play_button_bottom + target_bottom - lyric_slot_top - lyric_slot_bottom) / 2.;
-        let mut lyric_top_padding = px((2. * delta).max(0.));
-        let mut lyric_bottom_padding = px((-2. * delta).max(0.));
-        let base_available = (lyric_slot_bottom - lyric_slot_top).max(px(0.));
-        let compensated_available =
-            (base_available - lyric_top_padding - lyric_bottom_padding).max(px(0.));
-        let two_line_height = active_line_height + lyric_gap + secondary_line_height;
-        let mut show_secondary = lyric_secondary.is_some();
-        let needed_height = if show_secondary {
-            two_line_height
-        } else {
-            active_line_height
-        };
-        if needed_height > compensated_available {
-            lyric_top_padding = px(0.);
-            lyric_bottom_padding = px(0.);
-            if show_secondary && two_line_height > base_available {
-                show_secondary = false;
-            }
-        }
         let mut lyric_group = v_flex()
             .flex_shrink_0()
             .w_full()
@@ -1477,7 +1494,7 @@ impl CadenceView {
                     .text_center()
                     .truncate()
                     .text_sm()
-                    .line_height(relative(MINI_LYRIC_LINE_HEIGHT))
+                    .line_height(lyric_layout.active_line_height)
                     .text_color(if lyric_active {
                         theme.foreground
                     } else {
@@ -1485,14 +1502,16 @@ impl CadenceView {
                     })
                     .child(lyric_text),
             );
-        if show_secondary && let Some(text) = lyric_secondary {
+        if lyric_layout.show_secondary
+            && let Some(text) = lyric_secondary
+        {
             lyric_group = lyric_group.child(
                 div()
                     .w_full()
                     .text_center()
                     .truncate()
                     .text_xs()
-                    .line_height(relative(MINI_LYRIC_LINE_HEIGHT))
+                    .line_height(lyric_layout.secondary_line_height)
                     .text_color(muted)
                     .child(text),
             );
@@ -1504,9 +1523,12 @@ impl CadenceView {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .pt(lyric_top_padding)
-            .pb(lyric_bottom_padding)
-            .child(lyric_group);
+            .pb(px(MINI_LYRIC_BOTTOM_SAFETY));
+        let lyrics_area = if lyric_layout.mounted {
+            lyrics_area.child(lyric_group)
+        } else {
+            lyrics_area
+        };
 
         let controls_row = h_flex()
             .flex_shrink_0()
@@ -1572,6 +1594,8 @@ impl CadenceView {
 
         let top_row = h_flex()
             .w_full()
+            .h(px(40.))
+            .flex_shrink_0()
             .items_center()
             .gap(px(6.))
             .child(div().flex_1().min_w_0().child(title_strip))
@@ -1593,7 +1617,7 @@ impl CadenceView {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(muted)
+                    .text_color(secondary_foreground)
                     .child("播放队列为空")
                     .into_any_element()
             } else if let Some(snapshot) = self.mini_queue_snapshot.as_ref() {
@@ -1601,10 +1625,13 @@ impl CadenceView {
                 let playback = self.playback.clone();
                 let scroll_handle = self.mini_queue_scroll.clone();
                 let foreground = theme.foreground;
+                let secondary_foreground = theme.secondary_foreground;
+                let primary = theme.primary;
+                let transparent = theme.transparent;
                 uniform_list(
                     ("mini-queue-list", queue_generation),
                     queue_len,
-                    move |range, _window, _cx| {
+                    move |range, _window, cx| {
                         range
                             .filter_map(|index| {
                                 let track = tracks.get(index)?;
@@ -1613,21 +1640,48 @@ impl CadenceView {
                                 let mid = track.mid.clone();
                                 let title = track.title.clone();
                                 let artists = track.artists.clone();
-                                let label = if artists.trim().is_empty() {
+                                let duration = if track.duration_seconds == 0 {
+                                    "—".to_owned()
+                                } else {
+                                    format_duration(track.duration_seconds)
+                                };
+                                let mut label = if artists.trim().is_empty() {
                                     title.clone()
                                 } else {
                                     format!("{title} - {artists}")
                                 };
+                                if track.duration_seconds > 0 {
+                                    label.push_str(&format!(" · {duration}"));
+                                }
+                                let row_variant = ButtonCustomVariant::new(cx)
+                                    .color(if selected {
+                                        // ButtonCustomVariant 把常态底色按 20% 混合，反算得到 0.14。
+                                        primary.alpha(0.7)
+                                    } else {
+                                        transparent
+                                    })
+                                    .foreground(foreground)
+                                    .hover(if selected {
+                                        primary.alpha(0.20)
+                                    } else {
+                                        foreground.alpha(0.08)
+                                    })
+                                    .active(if selected {
+                                        primary.alpha(0.24)
+                                    } else {
+                                        foreground.alpha(0.12)
+                                    })
+                                    .shadow(false);
                                 let playback = playback.clone();
                                 Some(
                                     Button::new(("mini-queue-row", index))
-                                        .ghost()
+                                        .custom(row_variant)
                                         .rounded(px(6.))
                                         .w_full()
-                                        .h(px(44.))
+                                        .h(px(34.))
                                         .p_0()
                                         .px(px(8.))
-                                        .when(selected, |this| this.bg(active_row_bg))
+                                        .tooltip(label.clone())
                                         .accessibility_label(label)
                                         .child(
                                             h_flex()
@@ -1656,28 +1710,55 @@ impl CadenceView {
                                                         }),
                                                 )
                                                 .child(
-                                                    v_flex()
+                                                    h_flex()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .gap(px(1.))
+                                                        .items_center()
+                                                        .gap(px(6.))
                                                         .child(
                                                             div()
-                                                                .w_full()
+                                                                .min_w_0()
                                                                 .truncate()
-                                                                .text_sm()
+                                                                .text_size(px(14.))
+                                                                .line_height(px(20.))
+                                                                .when(selected, |this| {
+                                                                    this.font_medium()
+                                                                })
                                                                 .text_color(foreground)
                                                                 .child(title),
                                                         )
                                                         .when(!artists.trim().is_empty(), |this| {
                                                             this.child(
                                                                 div()
-                                                                    .w_full()
+                                                                    .min_w_0()
+                                                                    .max_w(relative(0.38))
+                                                                    .flex_shrink_0()
                                                                     .truncate()
-                                                                    .text_xs()
-                                                                    .text_color(muted)
+                                                                    .text_size(px(12.))
+                                                                    .line_height(px(18.))
+                                                                    .text_color(
+                                                                        secondary_foreground,
+                                                                    )
                                                                     .child(artists),
                                                             )
                                                         }),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .w(px(52.))
+                                                        .flex_shrink_0()
+                                                        .justify_end()
+                                                        .text_size(px(12.))
+                                                        .line_height(px(18.))
+                                                        .text_color(secondary_foreground)
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_right()
+                                                                .child(duration),
+                                                        ),
                                                 ),
                                         )
                                         .on_click(move |_, _, cx| {
@@ -1725,9 +1806,8 @@ impl CadenceView {
                     .w_full()
                     .h(queue_height)
                     .flex_shrink_0()
-                    .rounded(px(8.))
-                    .bg(theme.muted.alpha(0.96))
-                    .p_1()
+                    .p_0()
+                    .py(px(3.))
                     .child(body),
             )
         } else {
@@ -1743,8 +1823,12 @@ impl CadenceView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .pt(px(MINI_BOTTOM_PADDING))
+            .pb(px(MINI_BOTTOM_PADDING));
+        let mut column = v_flex()
+            .w_full()
+            .max_w(px(MINI_WINDOW_WIDTH))
+            .mx_auto()
             .px(px(12.))
-            .pb(px(MINI_BOTTOM_PADDING))
             .child(
                 v_flex()
                     .w_full()
@@ -1754,13 +1838,18 @@ impl CadenceView {
                     .child(top_row)
                     .child(lyrics_area),
             );
-        let root = if let Some(panel) = queue_panel {
-            root.child(div().w_full().h(px(MINI_QUEUE_GAP)).flex_shrink_0())
-                .child(panel)
-        } else {
-            root
-        };
-        root.into_any_element()
+        if let Some(panel) = queue_panel {
+            column = column.child(
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .child(div().w_full().h(px(1.)))
+                    .child(div().w_full().h(px(1.)).bg(theme.foreground.alpha(0.18)))
+                    .child(div().w_full().h(px(2.)))
+                    .child(panel),
+            );
+        }
+        root.child(column).into_any_element()
     }
 
     fn render_main(
